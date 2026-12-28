@@ -20,9 +20,16 @@
               <circle cx="12.2" cy="16.8" r="1.4" fill="var(--bg)"/>
               <circle cx="19.8" cy="16.8" r="1.4" fill="var(--bg)"/>
             </svg>
-            <span>CatDrop</span>
+            <span class="brand-stack">
+              <span class="brand-name">CatDrop</span>
+              <span class="session-sub" id="session-sub" hidden>
+                <span class="peer-tag mono" id="peer-tag"></span>
+                <span class="sub-sep" id="sub-sep" hidden>·</span>
+                <span class="sub-dot" id="sub-dot" aria-hidden="true"></span>
+                <span class="sub-label" id="sub-label"></span>
+              </span>
+            </span>
           </a>
-          <span class="peer-tag mono" id="peer-tag" hidden></span>
         </div>
         <div class="topbar-right">
           <div class="status" id="path-status" data-state="loading" role="status" aria-live="polite">
@@ -34,12 +41,14 @@
             <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span>Save all</span>
           </button>
-          <button type="button" class="text-btn subtle" id="clear-transfers" hidden>Clear</button>
-          <button type="button" class="btn btn-sm btn-icon-sq top-icon-btn" id="settings-btn" title="Settings" aria-label="Settings">
-            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          <button type="button" class="ghost-icon-btn" id="clear-transfers" title="Clear history" aria-label="Clear history" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
-          <button type="button" class="btn btn-sm btn-icon-sq top-icon-btn" id="disconnect-btn" title="Disconnect" aria-label="Disconnect" hidden>
-            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m19 5 3-3M2 22l3-3M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4ZM7.5 13.5 10 11M10.5 16.5 13 14M12 6l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <button type="button" class="ghost-icon-btn" id="settings-btn" title="Settings" aria-label="Settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          </button>
+          <button type="button" class="ghost-icon-btn" id="disconnect-btn" title="Disconnect" aria-label="Disconnect" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m19 5 3-3M2 22l3-3M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4ZM7.5 13.5 10 11M10.5 16.5 13 14M12 6l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
         </div>
       </div>
@@ -145,20 +154,24 @@
       <form class="chat-composer" id="chat-composer" autocomplete="off">
         <div class="composer-inner">
           <input type="file" id="file-input" multiple hidden>
-          <button type="button" class="composer-icon-btn" id="attach-btn" title="Attach files" aria-label="Attach files">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
-          <textarea id="msg-input" class="chat-input" rows="1" placeholder="Message…" aria-label="Message"></textarea>
-          <button type="submit" class="btn btn-primary composer-send" id="send-btn" disabled>Send</button>
+          <div class="composer-pill">
+            <button type="button" class="composer-attach-btn" id="attach-btn" title="Attach files" aria-label="Attach files">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <textarea id="msg-input" class="chat-input" rows="1" placeholder="Message" aria-label="Message"></textarea>
+            <button type="submit" class="composer-send-btn" id="send-btn" title="Send" aria-label="Send" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
         </div>
       </form>
 
       <div class="disconnected-bar" id="disconnected-bar" hidden>
         <div class="disconnected-inner">
-          <span id="disconnected-text">Peer disconnected. History is still here to read or copy.</span>
+          <span class="disconnected-text" id="disconnected-text">Peer disconnected.</span>
           <div class="disconnected-actions">
-            <button type="button" class="btn btn-sm" id="reconnect-btn" hidden>Reconnect</button>
-            <button type="button" class="btn btn-sm btn-primary" id="new-session-btn">New session</button>
+            <button type="button" class="btn btn-sm btn-primary" id="reconnect-btn" hidden>Reconnect</button>
+            <button type="button" class="btn btn-sm" id="new-session-btn">New session</button>
           </div>
         </div>
       </div>

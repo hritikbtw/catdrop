@@ -439,7 +439,14 @@ class StreamConn {
     try { if (oldDc) { oldDc.onclose = null; oldDc.onerror = null; oldDc.close(); } } catch {}
     try { if (oldPc) { oldPc.onconnectionstatechange = null; oldPc.onicecandidate = null; oldPc.close(); } } catch {}
     if (notifyRemote && wasUsingDC && !this.remoteFin) {
+      this.dcLostPending = true;
+      this.dcLostRetries = 0;
+      this.dcLostSentAt = performance.now();
       try { this.sendCtrlRemote({ type: "dc-lost" }); } catch {}
+      this.ensureDerpRetryTimer();
+    } else if (!notifyRemote) {
+      this.dcLostPending = false;
+      try { this.sendCtrlRemote({ type: "dc-lost-ack" }); } catch {}
     }
     if (wasUsingDC) this.onFallbackDerp?.();
   }
@@ -489,6 +496,10 @@ class StreamConn {
 
   pushDerpData(body) {
     if (this.closed || body.length < 4) return;
+    // Peer is actively transmitting on DERP — immediately drop our DC so both sides stay in lockstep.
+    if (this.usingDC) {
+      this.fallbackToDerp(false);
+    }
     const seq = new DataView(body.buffer, body.byteOffset, 4).getUint32(0, false);
     const data = body.subarray(4);
     if (seq < this.derpRecvNext) {
@@ -517,12 +528,24 @@ class StreamConn {
   ensureDerpRetryTimer() {
     if (this.derpRetryTimer || this.closed) return;
     this.derpRetryTimer = setInterval(() => {
-      if (this.closed || this.derpUnacked.size === 0) {
+      if (this.closed || (this.derpUnacked.size === 0 && !this.dcLostPending)) {
         clearInterval(this.derpRetryTimer);
         this.derpRetryTimer = null;
         return;
       }
       const now = performance.now();
+      if (this.dcLostPending) {
+        const wait = Math.min(DERP_RETRY_MAX_MS, DERP_RETRY_MS * Math.pow(1.4, this.dcLostRetries || 0));
+        if (now - (this.dcLostSentAt || 0) >= wait) {
+          if ((this.dcLostRetries || 0) >= DERP_MAX_RETRIES) {
+            this.dcLostPending = false;
+          } else {
+            this.dcLostRetries = (this.dcLostRetries || 0) + 1;
+            this.dcLostSentAt = now;
+            try { this.sendCtrlRemote({ type: "dc-lost" }); } catch {}
+          }
+        }
+      }
       for (const [seq, entry] of this.derpUnacked) {
         const wait = Math.min(DERP_RETRY_MAX_MS, DERP_RETRY_MS * Math.pow(1.4, entry.retries));
         if (now - entry.sentAt < wait) continue;
@@ -1026,14 +1049,14 @@ export async function createJsEngine({
     return { iceServers: DEFAULT_ICE_SERVERS };
   }
 
-  function setupReceiverIce(stream, pc, derp, peerPub, cipher) {
+  function setupReceiverIce(stream, pc, sendCtrl) {
     pc.onicecandidate = (event) => {
       if (!event.candidate || stream.closed) return;
       try {
-        sendEncrypted(derp, peerPub, cipher, encodeCtrl(stream.idBytes, {
+        sendCtrl({
           type: "ice",
           candidate: event.candidate.toJSON(),
-        }));
+        });
       } catch {}
     };
     pc.ondatachannel = (event) => {
@@ -1082,11 +1105,11 @@ export async function createJsEngine({
       const peerPub = srcPub.slice();
       const sendCtrl = (ctrl) => {
         const active = isPake ? pakeDerp : listenDerp;
-        if (active) sendEncrypted(active, peerPub, cipher, encodeCtrl(sidBytes, ctrl));
+        if (active?.ready) sendEncrypted(active, peerPub, cipher, encodeCtrl(sidBytes, ctrl));
       };
       const sendData = (seq, chunk) => {
         const active = isPake ? pakeDerp : listenDerp;
-        if (active) sendEncrypted(active, peerPub, cipher, encodeData(sidBytes, seq, chunk));
+        if (active?.ready) sendEncrypted(active, peerPub, cipher, encodeData(sidBytes, seq, chunk));
       };
       const stream = new StreamConn({
         idBytes: sidBytes,
@@ -1143,7 +1166,7 @@ export async function createJsEngine({
       try {
         const pc = new RTCPeerConnection(makeIceConfig());
         stream.pc = pc;
-        setupReceiverIce(stream, pc, derp, session.peerPub, cipher);
+        setupReceiverIce(stream, pc, session.sendCtrl);
         watchPeerConnection(
           stream,
           pc,
@@ -1822,7 +1845,9 @@ export async function createJsEngine({
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     for (const s of sessions.values()) {
       if (s.stream.closed) continue;
-      if (s.stream.usingDC && s.stream.pc && s.stream.pc.connectionState !== "connected") {
+      if (s.stream.dcLostPending) {
+        try { s.sendCtrl({ type: "dc-lost" }); } catch {}
+      } else if (s.stream.usingDC && s.stream.pc && s.stream.pc.connectionState !== "connected") {
         triggerIceRestart(s);
       }
     }
