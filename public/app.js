@@ -1381,6 +1381,25 @@ ui.copyAddr.addEventListener("click", async () => {
   }
 });
 
+let peerInputJustFocused = false;
+ui.peerInput.addEventListener("focus", () => {
+  if (!ui.peerInput.value) return;
+  peerInputJustFocused = true;
+  ui.peerInput.select();
+});
+ui.peerInput.addEventListener("mouseup", (e) => {
+  if (!peerInputJustFocused) return;
+  peerInputJustFocused = false;
+  e.preventDefault();
+});
+ui.listenAddr.addEventListener("click", () => {
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.selectNodeContents(ui.listenAddr);
+  selection.removeAllRanges();
+  selection.addRange(range);
+});
 ui.peerInput.addEventListener("input", updateConnectButton);
 ui.peerInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !ui.connectBtn.disabled) ui.connectBtn.click();
