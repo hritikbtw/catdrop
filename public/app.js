@@ -93,6 +93,7 @@ const ui = {
   sendBtn: $("send-btn"),
   disconnectedBar: $("disconnected-bar"),
   disconnectedText: $("disconnected-text"),
+  reconnectBtn: $("reconnect-btn"),
   newSessionBtn: $("new-session-btn"),
   saveAllBtn: $("save-all-btn"),
   clearTransfers: $("clear-transfers"),
@@ -112,6 +113,8 @@ let listener = null;
 let session = null; // Active bidirectional PairedSession
 let sessionEnded = false; // Keep chat visible after disconnect until dismissed
 let disconnectedLabel = "Peer disconnected. History is still here to read or copy.";
+let lastPeerAddress = "";
+let lastPeerNodeKey = "";
 let engineMode = "js";
 let bootSeq = 0;
 let fatalError = null;
@@ -335,7 +338,7 @@ function renderTransport() {
     const state = peer?.state || "derp";
     const labels = {
       direct: "Direct P2P",
-      connecting: "Upgrading…",
+      connecting: "Reconnecting…",
       "webrtc-relay": "TURN relay",
       derp: "DERP relay",
     };
@@ -360,6 +363,9 @@ function syncView() {
   ui.chatComposer.hidden = !paired;
   ui.disconnectedBar.hidden = !sessionEnded || paired;
   ui.disconnectedText.textContent = disconnectedLabel;
+  ui.reconnectBtn.hidden = !sessionEnded || paired || !lastPeerAddress;
+  ui.reconnectBtn.disabled = connecting;
+  ui.reconnectBtn.textContent = connecting ? "Reconnecting…" : "Reconnect";
   if (!paired) {
     ui.dropOverlay.hidden = true;
     dragDepth = 0;
@@ -1292,13 +1298,17 @@ function attachSession(conn, reader) {
     return;
   }
   clearAlert();
+  const samePeerReconnect = Boolean(sessionEnded && lastPeerNodeKey && conn.peerNodeKey === lastPeerNodeKey);
   sessionEnded = false;
-  resetTimeline();
+  if (!samePeerReconnect) {
+    resetTimeline();
+  }
+  if (conn.peerNodeKey) lastPeerNodeKey = conn.peerNodeKey;
   ui.msgInput.value = "";
-  autoGrowComposer();
 
   session = new PairedSession(conn, reader);
   syncView();
+  autoGrowComposer();
   void session.startReadLoop();
 }
 
@@ -1345,9 +1355,7 @@ async function connectToPeer(rawValue) {
   const controller = new AbortController();
   connectAbort = controller;
   connecting = true;
-  updateConnectButton();
-  updateEngineUI();
-  renderTransport();
+  syncView();
 
   let conn = null;
   try {
@@ -1371,6 +1379,7 @@ async function connectToPeer(rawValue) {
     const reply = await reader.readExact(4);
     if (controller.signal.aborted) throw controller.signal.reason;
     if (!isMagic(reply)) throw new Error("Peer did not accept the paired session.");
+    lastPeerAddress = address;
     connecting = false;
     connectAbort = null;
     attachSession(conn, reader);
@@ -1383,9 +1392,7 @@ async function connectToPeer(rawValue) {
     if (connectAbort === controller) {
       connectAbort = null;
       connecting = false;
-      updateConnectButton();
-      updateEngineUI();
-      renderTransport();
+      syncView();
     }
   }
 }
@@ -1691,8 +1698,12 @@ ui.disconnectBtn.addEventListener("click", () => {
 });
 
 function autoGrowComposer() {
-  ui.msgInput.style.height = "auto";
-  ui.msgInput.style.height = `${Math.min(120, ui.msgInput.scrollHeight)}px`;
+  if (!ui.msgInput.value) {
+    ui.msgInput.style.height = "";
+  } else {
+    ui.msgInput.style.height = "auto";
+    ui.msgInput.style.height = `${Math.max(36, Math.min(120, ui.msgInput.scrollHeight))}px`;
+  }
   ui.sendBtn.disabled = !session || !ui.msgInput.value.trim();
 }
 
@@ -1727,8 +1738,16 @@ ui.fileInput.addEventListener("change", () => {
   ui.fileInput.value = "";
 });
 
+ui.reconnectBtn.addEventListener("click", () => {
+  if (lastPeerAddress && !connecting && !session) {
+    void connectToPeer(lastPeerAddress);
+  }
+});
+
 ui.newSessionBtn.addEventListener("click", () => {
   sessionEnded = false;
+  lastPeerAddress = "";
+  lastPeerNodeKey = "";
   resetTimeline();
   clearAlert();
   syncView();

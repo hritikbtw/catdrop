@@ -153,7 +153,10 @@
 
       <div class="disconnected-bar" id="disconnected-bar" hidden>
         <span id="disconnected-text">Peer disconnected. History is still here to read or copy.</span>
-        <button type="button" class="btn btn-sm btn-primary" id="new-session-btn">New session</button>
+        <div class="disconnected-actions">
+          <button type="button" class="btn btn-sm" id="reconnect-btn" hidden>Reconnect</button>
+          <button type="button" class="btn btn-sm btn-primary" id="new-session-btn">New session</button>
+        </div>
       </div>
     </main>
 
