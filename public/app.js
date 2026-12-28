@@ -1,4 +1,4 @@
-import { createJsEngine, isJsAddress } from "./js-engine.js";
+import { createJsEngine, isJsAddress, isPairingCode, normalizePairingCode } from "./js-engine.js";
 
 const DERP_MAP_URL = new URL("./derpmap.json", location.href).href;
 const derpMapPromise = fetch(DERP_MAP_URL)
@@ -32,6 +32,10 @@ const ui = {
   engineDesc: $("engine-desc"),
   engineFootnote: $("engine-footnote"),
   addressArea: $("address-area"),
+  codeBlock: $("code-block"),
+  pairingCode: $("pairing-code"),
+  copyCode: $("copy-code"),
+  rotateCode: $("rotate-code"),
   listenAddr: $("listen-addr"),
   copyAddr: $("copy-addr"),
   copyLink: $("copy-link"),
@@ -143,6 +147,7 @@ function normalizeAddress(value) {
     }
   }
   if (text.startsWith("tailcat=")) text = text.slice("tailcat=".length);
+  if (isPairingCode(text)) return normalizePairingCode(text);
   return text.replace(/\s+/g, "");
 }
 
@@ -602,7 +607,7 @@ async function sendOne(item, address) {
 }
 
 function detectAddressEngine(address) {
-  if (isJsAddress(address)) return "js";
+  if (isPairingCode(address) || isJsAddress(address)) return "js";
   if (address.startsWith("tc")) return "wasm";
   return null;
 }
@@ -1109,6 +1114,8 @@ async function boot(mode = engineMode) {
   }
 
   ui.addressArea.hidden = true;
+  ui.codeBlock.hidden = true;
+  ui.pairingCode.textContent = "…";
   ui.qrCode.replaceChildren();
   ui.detailRegion.textContent = "-";
   ui.detailNode.textContent = "-";
@@ -1137,6 +1144,11 @@ async function boot(mode = engineMode) {
         activePeers.clear();
         for (const peer of peers) activePeers.set(peer.peerNodeKey, peer);
         renderTransport();
+      },
+      onPairingCodeChange: (code) => {
+        if (seq !== bootSeq) return;
+        ui.pairingCode.textContent = code || "…";
+        ui.codeBlock.hidden = !code;
       },
       onError: (err) => handleRuntimeError(err, seq),
     };
@@ -1224,6 +1236,35 @@ function flashButton(btn, label, ok = true) {
     copyTimers.delete(btn);
   }, 1800));
 }
+
+ui.copyCode.addEventListener("click", async () => {
+  const code = runtime?.pairingCode;
+  if (!code) return;
+  try {
+    await navigator.clipboard.writeText(code);
+    flashButton(ui.copyCode, "Copied");
+  } catch {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(ui.pairingCode);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    flashButton(ui.copyCode, "Selected", false);
+  }
+});
+
+ui.rotateCode.addEventListener("click", async () => {
+  if (!runtime?.rotatePairingCode) return;
+  ui.rotateCode.disabled = true;
+  ui.pairingCode.textContent = "…";
+  try {
+    await runtime.rotatePairingCode();
+  } catch (err) {
+    showAlert(`Could not rotate pairing code: ${err?.message || err}`);
+  } finally {
+    ui.rotateCode.disabled = false;
+  }
+});
 
 ui.copyAddr.addEventListener("click", async () => {
   if (!listener?.address) return;

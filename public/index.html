@@ -45,6 +45,17 @@
         </div>
 
         <div id="address-area" hidden>
+          <div class="code-block" id="code-block" hidden>
+            <label class="field-label" for="pairing-code">Pairing code</label>
+            <div class="code-row">
+              <code class="pairing-code" id="pairing-code" tabindex="0">…</code>
+              <button type="button" class="btn btn-sm" id="copy-code"><span>Copy</span></button>
+              <button type="button" class="btn btn-sm btn-icon-sq" id="rotate-code" title="New code" aria-label="Generate new pairing code">
+                <svg class="btn-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 3v3.5H9.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+            </div>
+          </div>
+
           <label class="field-label" for="listen-addr">Your address</label>
           <div class="address-box">
             <code class="address" id="listen-addr" tabindex="0"></code>
@@ -87,7 +98,7 @@
 
         <label class="field-label" for="send-addr">Recipient address</label>
         <div class="input-group">
-          <input type="text" id="send-addr" class="input mono" placeholder="cd1..., tc..., or invite link" spellcheck="false" autocomplete="off" autocapitalize="off">
+          <input type="text" id="send-addr" class="input mono" placeholder="word-word-word, cd1..., or link" spellcheck="false" autocomplete="off" autocapitalize="off">
           <button type="button" class="input-btn" id="scan-btn" title="Scan QR code" aria-label="Scan QR code">
             <svg class="btn-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5.5V4a1.5 1.5 0 0 1 1.5-1.5h1.5M10.5 2.5H12A1.5 1.5 0 0 1 13.5 4v1.5M13.5 10.5V12a1.5 1.5 0 0 1-1.5 1.5h-1.5M5.5 13.5H4A1.5 1.5 0 0 1 2.5 12v-1.5M2.5 8h11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             <span>Scan</span>

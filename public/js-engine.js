@@ -2,6 +2,15 @@
 // Uses Tailscale's public DERP WebSocket relays for E2E-encrypted signaling
 // and relay fallback, with native browser WebRTC DataChannels for direct P2P.
 
+import {
+  cpaceRespondReceiver,
+  cpaceStartSender,
+  derivePairingRendezvous,
+  generatePairingCode,
+  isPairingCode,
+  normalizePairingCode,
+} from "./cpace.js";
+
 const DERP_MAGIC = new Uint8Array([0x44, 0x45, 0x52, 0x50, 0xf0, 0x9f, 0x94, 0x91]);
 const FRAME_SERVER_KEY = 0x01;
 const FRAME_CLIENT_INFO = 0x02;
@@ -16,6 +25,16 @@ const FRAME_PONG = 0x13;
 
 const PKT_CTRL = 0x01;
 const PKT_DATA = 0x02;
+const PKT_PAKE_INIT = 0x03;
+const PKT_PAKE_RESP = 0x04;
+const PKT_PAKE_CONFIRM = 0x05;
+const PKT_PAKE_ERR = 0x06;
+const PKT_PAKE_OK = 0x07;
+
+const PAKE_TIMEOUT_MS = 12_000;
+const PAKE_MAX_FAILURES = 3;
+
+export { isPairingCode, normalizePairingCode };
 
 const SID_LEN = 16;
 const DERP_CHUNK_SIZE = 16 * 1024;
@@ -770,18 +789,29 @@ async function readPeerStats(pc, peerNodeKey) {
 export async function createJsEngine({
   onConnection,
   onTransportChange,
+  onPairingCodeChange,
   onError,
 } = {}) {
   const nacl = getNacl();
   let webRTCEnabled = true;
   let closed = false;
   let derpMapCache = null;
+  let savedDerpMapURL = null;
 
   const listenKeyPair = nacl.box.keyPair();
   const listenPsk = nacl.randomBytes(32);
   let listenRegion = null;
   let listenDerp = null;
   let listenAddress = "";
+
+  // Separate DERP rendezvous socket for CPace short-code pairing.
+  let pairingCode = "";
+  let pakeDerp = null;
+  let pakeKeyPair = null;
+  let pakeFailures = 0;
+  let pakeSeq = 0;
+  const pakePending = new Map(); // senderPubHex:sidHex -> receiver CPace state
+  const pakeCiphers = new Map(); // senderPubHex -> { cipher, peerPub }
 
   const peers = new Map(); // peerNodeKey -> transport state
   const sessions = new Map(); // sidHex -> { stream, cipher, peerPub, pc, isSender, ... }
@@ -854,8 +884,18 @@ export async function createJsEngine({
     };
   }
 
-  async function handleIncomingPacket(srcPub, ciphertext) {
-    const cipher = getServerCipherForPeer(srcPub);
+  async function handleIncomingPacket(srcPub, ciphertext, derp = listenDerp, cipherMap = peerCiphers, isPake = false) {
+    let cipher = null;
+    if (isPake) {
+      if (ciphertext.length >= 1 + SID_LEN && (ciphertext[0] === PKT_PAKE_INIT || ciphertext[0] === PKT_PAKE_CONFIRM)) {
+        await handlePakeServerPacket(derp, srcPub, ciphertext);
+        return;
+      }
+      cipher = cipherMap.get(toHex(srcPub))?.cipher || null;
+      if (!cipher) return;
+    } else {
+      cipher = getServerCipherForPeer(srcPub);
+    }
     const plain = cipher.open(ciphertext);
     if (!plain || plain.length < 1 + SID_LEN) return;
     const kind = plain[0];
@@ -884,8 +924,8 @@ export async function createJsEngine({
       const stream = new StreamConn({
         idBytes: sidBytes,
         peerNodeKey,
-        onCtrl: (ctrl) => sendEncrypted(listenDerp, peerPub, cipher, encodeCtrl(sidBytes, ctrl)),
-        onData: (seq, chunk) => sendEncrypted(listenDerp, peerPub, cipher, encodeData(sidBytes, seq, chunk)),
+        onCtrl: (ctrl) => sendEncrypted(derp, peerPub, cipher, encodeCtrl(sidBytes, ctrl)),
+        onData: (seq, chunk) => sendEncrypted(derp, peerPub, cipher, encodeData(sidBytes, seq, chunk)),
         onClose: () => {
           sessions.delete(sid);
           removePeerIfIdle(peerNodeKey);
@@ -906,7 +946,7 @@ export async function createJsEngine({
     if (msg.type === "offer") {
       if (!webRTCEnabled || typeof RTCPeerConnection !== "function") {
         try {
-          sendEncrypted(listenDerp, session.peerPub, cipher, encodeCtrl(sidBytes, { type: "answer-declined" }));
+          sendEncrypted(derp, session.peerPub, cipher, encodeCtrl(sidBytes, { type: "answer-declined" }));
         } catch {}
         setPeerState(peerNodeKey, { state: "derp" });
         return;
@@ -914,7 +954,7 @@ export async function createJsEngine({
       try {
         const pc = new RTCPeerConnection(makeIceConfig());
         stream.pc = pc;
-        setupReceiverIce(stream, pc, listenDerp, session.peerPub, cipher);
+        setupReceiverIce(stream, pc, derp, session.peerPub, cipher);
         await pc.setRemoteDescription(msg.sdp);
         for (const c of session.pendingCandidates) {
           await pc.addIceCandidate(c).catch(() => {});
@@ -922,7 +962,7 @@ export async function createJsEngine({
         session.pendingCandidates = [];
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        sendEncrypted(listenDerp, session.peerPub, cipher, encodeCtrl(sidBytes, {
+        sendEncrypted(derp, session.peerPub, cipher, encodeCtrl(sidBytes, {
           type: "answer",
           sdp: pc.localDescription.toJSON(),
         }));
@@ -955,6 +995,135 @@ export async function createJsEngine({
     for (const s of sessions.values()) {
       if (s.stream.peerNodeKey === peerNodeKey && !s.stream.usingDC && !s.stream.remoteFin) {
         s.stream.fail(new Error("Peer disconnected"));
+      }
+    }
+  }
+
+  function sortedRegionIds(map) {
+    return Object.keys(map?.Regions || {}).map(Number).filter((n) => n > 0).sort((a, b) => a - b);
+  }
+
+  async function handlePakeServerPacket(derp, srcPub, bytes) {
+    const type = bytes[0];
+    const sidBytes = bytes.slice(1, 1 + SID_LEN);
+    const sidHex = toHex(sidBytes);
+    const srcHex = toHex(srcPub);
+    const key = `${srcHex}:${sidHex}`;
+
+    if (type === PKT_PAKE_INIT) {
+      if (bytes.length !== 1 + SID_LEN + 32) return;
+      pakeFailures += 1;
+      if (pakeFailures > PAKE_MAX_FAILURES && !closed) {
+        try { derp.sendPacket(srcPub, concatBytes(new Uint8Array([PKT_PAKE_ERR]), sidBytes)); } catch {}
+        void rotatePairingCode();
+        return;
+      }
+      const Ya = bytes.subarray(1 + SID_LEN, 1 + SID_LEN + 32);
+      const resp = cpaceRespondReceiver(pairingCode, sidBytes, Ya);
+      if (!resp) {
+        try { derp.sendPacket(srcPub, concatBytes(new Uint8Array([PKT_PAKE_ERR]), sidBytes)); } catch {}
+        return;
+      }
+      pakePending.set(key, { resp, peerPub: srcPub.slice(), createdAt: performance.now() });
+      if (pakePending.size > 32) {
+        const oldest = pakePending.keys().next().value;
+        if (oldest) pakePending.delete(oldest);
+      }
+      try {
+        derp.sendPacket(srcPub, concatBytes(new Uint8Array([PKT_PAKE_RESP]), sidBytes, resp.publicMsg, resp.confirmR));
+      } catch {}
+      return;
+    }
+
+    if (type === PKT_PAKE_CONFIRM) {
+      if (bytes.length !== 1 + SID_LEN + 32) return;
+      const entry = pakePending.get(key);
+      if (!entry) return;
+      pakePending.delete(key);
+      const confirmS = bytes.subarray(1 + SID_LEN, 1 + SID_LEN + 32);
+      if (!entry.resp.verifySender(confirmS)) {
+        try { derp.sendPacket(srcPub, concatBytes(new Uint8Array([PKT_PAKE_ERR]), sidBytes)); } catch {}
+        if (pakeFailures >= PAKE_MAX_FAILURES && !closed) {
+          void rotatePairingCode();
+        }
+        return;
+      }
+      pakeFailures = 0;
+      const recvKey = deriveStreamKey(nacl, entry.resp.isk, entry.peerPub, pakeKeyPair.publicKey, "s2r");
+      const sendKey = deriveStreamKey(nacl, entry.resp.isk, pakeKeyPair.publicKey, entry.peerPub, "r2s");
+      pakeCiphers.set(srcHex, { cipher: new PeerCipher(sendKey, recvKey), peerPub: entry.peerPub });
+      try { derp.sendPacket(srcPub, concatBytes(new Uint8Array([PKT_PAKE_OK]), sidBytes)); } catch {}
+    }
+  }
+
+  async function rotatePairingCode() {
+    if (closed || !savedDerpMapURL) return pairingCode;
+    const seq = ++pakeSeq;
+    const prev = pakeDerp;
+    pakeDerp = null;
+    pakePending.clear();
+    pakeCiphers.clear();
+    pakeFailures = 0;
+    if (prev) {
+      try { prev.close(); } catch {}
+    }
+    const map = await ensureDerpMap(savedDerpMapURL);
+    const ids = sortedRegionIds(map);
+    if (!ids.length) throw new Error("DERP map has no regions");
+    const nextCode = generatePairingCode();
+    const { regionId, rxKeyPair } = derivePairingRendezvous(nextCode, ids);
+    const region = map.Regions[String(regionId)];
+    const client = new DerpClient(derpNodeUrl(region), rxKeyPair, {
+      onPacket: (src, pkt) => {
+        if (seq !== pakeSeq) return;
+        void handleIncomingPacket(src, pkt, client, pakeCiphers, true);
+      },
+      onPeerGone: handlePeerGone,
+      onClose: () => {
+        if (!closed && seq === pakeSeq && pakeDerp === client) {
+          setTimeout(() => {
+            if (!closed && seq === pakeSeq) void reconnectPake(seq, region, rxKeyPair);
+          }, 1500);
+        }
+      },
+    });
+    await client.connect();
+    if (closed || seq !== pakeSeq) {
+      client.close();
+      return pairingCode;
+    }
+    pairingCode = nextCode;
+    pakeKeyPair = rxKeyPair;
+    pakeDerp = client;
+    onPairingCodeChange?.(pairingCode);
+    return pairingCode;
+  }
+
+  async function reconnectPake(seq, region, rxKeyPair) {
+    if (closed || seq !== pakeSeq) return;
+    try {
+      const client = new DerpClient(derpNodeUrl(region), rxKeyPair, {
+        onPacket: (src, pkt) => {
+          if (seq !== pakeSeq) return;
+          void handleIncomingPacket(src, pkt, client, pakeCiphers, true);
+        },
+        onPeerGone: handlePeerGone,
+        onClose: () => {
+          if (!closed && seq === pakeSeq && pakeDerp === client) {
+            setTimeout(() => {
+              if (!closed && seq === pakeSeq) void reconnectPake(seq, region, rxKeyPair);
+            }, 2500);
+          }
+        },
+      });
+      await client.connect();
+      if (closed || seq !== pakeSeq) { client.close(); return; }
+      pakeDerp = client;
+    } catch {
+      if (!closed && seq === pakeSeq) {
+        setTimeout(() => {
+          if (!closed && seq === pakeSeq) void reconnectPake(seq, region, rxKeyPair);
+        }, 3000);
       }
     }
   }
@@ -1044,21 +1213,128 @@ export async function createJsEngine({
     });
     client._packetHandlers = new Map();
     client._ciphers = new Map();
+    client._pairedCodes = new Map();
+    client._pakeWaiters = new Map();
     await client.connect();
     dialClients.set(regionId, client);
     return client;
   }
 
+  async function pairWithCode(client, code, rxPub) {
+    const existing = client._pairedCodes.get(code);
+    if (existing) return existing;
+
+    const targetKey = toHex(rxPub);
+    const pakeSid = nacl.randomBytes(SID_LEN);
+    const pakeSidHex = toHex(pakeSid);
+    const senderState = cpaceStartSender(code, pakeSid);
+    let cipher = null;
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        client._pakeWaiters.delete(pakeSidHex);
+        reject(new Error("Pairing timed out — check the code and confirm the receiver tab is open."));
+      }, PAKE_TIMEOUT_MS);
+
+      const fail = (err) => {
+        clearTimeout(timer);
+        client._pakeWaiters.delete(pakeSidHex);
+        reject(err);
+      };
+
+      const finishOk = () => {
+        clearTimeout(timer);
+        client._pakeWaiters.delete(pakeSidHex);
+        resolve();
+      };
+
+      client._pakeWaiters.set(pakeSidHex, (bytes) => {
+        const type = bytes[0];
+        if (type === PKT_PAKE_RESP) {
+          if (bytes.length !== 1 + SID_LEN + 32 + 32) {
+            fail(new Error("Invalid pairing response"));
+            return;
+          }
+          const Yb = bytes.subarray(1 + SID_LEN, 1 + SID_LEN + 32);
+          const confirmR = bytes.subarray(1 + SID_LEN + 32, 1 + SID_LEN + 64);
+          const done = senderState.finish(Yb, confirmR);
+          if (!done) {
+            fail(new Error("Wrong pairing code — check spelling and try again."));
+            return;
+          }
+          const sendKey = deriveStreamKey(nacl, done.isk, client.keyPair.publicKey, rxPub, "s2r");
+          const recvKey = deriveStreamKey(nacl, done.isk, rxPub, client.keyPair.publicKey, "r2s");
+          cipher = new PeerCipher(sendKey, recvKey);
+          try {
+            client.sendPacket(rxPub, concatBytes(new Uint8Array([PKT_PAKE_CONFIRM]), pakeSid, done.confirmS));
+          } catch (err) {
+            fail(err);
+          }
+        } else if (type === PKT_PAKE_OK) {
+          finishOk();
+        } else if (type === PKT_PAKE_ERR) {
+          fail(new Error("Pairing rejected — check the code and try again."));
+        }
+      });
+
+      client._packetHandlers.set(targetKey, (pkt) => {
+        if (pkt.length >= 1 + SID_LEN && (pkt[0] === PKT_PAKE_RESP || pkt[0] === PKT_PAKE_OK || pkt[0] === PKT_PAKE_ERR)) {
+          const waiter = client._pakeWaiters.get(toHex(pkt.subarray(1, 1 + SID_LEN)));
+          if (waiter) waiter(pkt);
+          return;
+        }
+        const activeCipher = client._ciphers.get(targetKey);
+        if (!activeCipher) return;
+        const plain = activeCipher.open(pkt);
+        if (!plain || plain.length < 1 + SID_LEN) return;
+        const kind = plain[0];
+        const pktSid = toHex(plain.subarray(1, 1 + SID_LEN));
+        const body = plain.subarray(1 + SID_LEN);
+        const session = sessions.get(pktSid);
+        if (!session) return;
+        if (kind === PKT_DATA) {
+          session.stream.pushDerpData(body);
+          return;
+        }
+        if (kind !== PKT_CTRL) return;
+        let msg;
+        try { msg = JSON.parse(dec.decode(body)); } catch { return; }
+        if (msg.type === "answer" && session.onAnswer) void session.onAnswer(msg.sdp);
+        else if (msg.type === "answer-declined" && session.onAnswerDeclined) session.onAnswerDeclined();
+        else if (msg.type === "ice" && msg.candidate && session.onIce) void session.onIce(msg.candidate);
+        else session.stream.handleRemoteCtrl(msg);
+      });
+
+      try {
+        client.sendPacket(rxPub, concatBytes(new Uint8Array([PKT_PAKE_INIT]), pakeSid, senderState.publicMsg));
+      } catch (err) {
+        fail(err);
+      }
+    });
+
+    client._ciphers.set(targetKey, cipher);
+    const entry = { targetPub: rxPub, cipher };
+    client._pairedCodes.set(code, entry);
+    return entry;
+  }
+
   return {
     engine: "js",
+
+    get pairingCode() { return pairingCode; },
+
+    rotatePairingCode,
 
     setWebRTCEnabled(enabled) {
       webRTCEnabled = Boolean(enabled);
     },
 
     async listenWithIdentity(derpMapURL) {
+      savedDerpMapURL = derpMapURL;
       await connectListenDerp(derpMapURL);
       listenAddress = encodeAddress(listenRegion.RegionID, listenKeyPair.publicKey, listenPsk);
+      // Start short-code CPace rendezvous in background so initial boot stays instant.
+      void rotatePairingCode().catch(() => {});
       return {
         address: listenAddress,
         nodeKey: `js:${toHex(listenKeyPair.publicKey)}`,
@@ -1067,6 +1343,14 @@ export async function createJsEngine({
     },
 
     async describeAddress(address) {
+      if (isPairingCode(address)) {
+        const map = derpMapCache;
+        const ids = sortedRegionIds(map);
+        if (!ids.length) return { RegionID: null, Region: [] };
+        const { regionId } = derivePairingRendezvous(address, ids);
+        const region = map?.Regions?.[String(regionId)] || null;
+        return { RegionID: regionId, Region: region ? [region] : [] };
+      }
       const parsed = parseAddress(address);
       const map = derpMapCache;
       const region = map?.Regions?.[String(parsed.regionId)] || null;
@@ -1078,19 +1362,37 @@ export async function createJsEngine({
 
     async dial(address, derpMapURL, { signal } = {}) {
       if (closed) throw new Error("Engine is closed");
-      const target = parseAddress(address);
       if (signal?.aborted) throw signal.reason || new Error("Aborted");
 
-      const client = await getDialClient(target.regionId, derpMapURL);
-      if (signal?.aborted) throw signal.reason || new Error("Aborted");
+      let client;
+      let targetPub;
+      let targetKey;
+      let cipher;
 
-      const targetKey = target.pubKeyHex;
-      let cipher = client._ciphers.get(targetKey);
-      if (!cipher) {
-        const sendKey = deriveStreamKey(nacl, target.psk, client.keyPair.publicKey, target.pubKey, "s2r");
-        const recvKey = deriveStreamKey(nacl, target.psk, target.pubKey, client.keyPair.publicKey, "r2s");
-        cipher = new PeerCipher(sendKey, recvKey);
-        client._ciphers.set(targetKey, cipher);
+      if (isPairingCode(address)) {
+        const code = normalizePairingCode(address);
+        const map = await ensureDerpMap(derpMapURL);
+        const ids = sortedRegionIds(map);
+        const { regionId, rxKeyPair } = derivePairingRendezvous(code, ids);
+        client = await getDialClient(regionId, derpMapURL);
+        if (signal?.aborted) throw signal.reason || new Error("Aborted");
+        const paired = await pairWithCode(client, code, rxKeyPair.publicKey);
+        targetPub = paired.targetPub;
+        targetKey = toHex(targetPub);
+        cipher = paired.cipher;
+      } else {
+        const target = parseAddress(address);
+        client = await getDialClient(target.regionId, derpMapURL);
+        if (signal?.aborted) throw signal.reason || new Error("Aborted");
+        targetPub = target.pubKey;
+        targetKey = target.pubKeyHex;
+        cipher = client._ciphers.get(targetKey);
+        if (!cipher) {
+          const sendKey = deriveStreamKey(nacl, target.psk, client.keyPair.publicKey, target.pubKey, "s2r");
+          const recvKey = deriveStreamKey(nacl, target.psk, target.pubKey, client.keyPair.publicKey, "r2s");
+          cipher = new PeerCipher(sendKey, recvKey);
+          client._ciphers.set(targetKey, cipher);
+        }
       }
 
       const sidBytes = nacl.randomBytes(SID_LEN);
@@ -1102,14 +1404,14 @@ export async function createJsEngine({
       const stream = new StreamConn({
         idBytes: sidBytes,
         peerNodeKey,
-        onCtrl: (ctrl) => sendEncrypted(client, target.pubKey, cipher, encodeCtrl(sidBytes, ctrl)),
-        onData: (seq, chunk) => sendEncrypted(client, target.pubKey, cipher, encodeData(sidBytes, seq, chunk)),
+        onCtrl: (ctrl) => sendEncrypted(client, targetPub, cipher, encodeCtrl(sidBytes, ctrl)),
+        onData: (seq, chunk) => sendEncrypted(client, targetPub, cipher, encodeData(sidBytes, seq, chunk)),
         onClose: () => {
           sessions.delete(sid);
           removePeerIfIdle(peerNodeKey);
         },
       });
-      sessions.set(sid, { stream, cipher, peerPub: target.pubKey, pendingCandidates });
+      sessions.set(sid, { stream, cipher, peerPub: targetPub, pendingCandidates });
 
       if (!client._packetHandlers.has(targetKey)) {
         client._packetHandlers.set(targetKey, (ciphertext) => {
@@ -1142,7 +1444,7 @@ export async function createJsEngine({
       const tryWebRTC = webRTCEnabled && typeof RTCPeerConnection === "function";
       setPeerState(peerNodeKey, { state: tryWebRTC ? "connecting" : "derp" });
 
-      sendEncrypted(client, target.pubKey, cipher, encodeCtrl(sidBytes, {
+      sendEncrypted(client, targetPub, cipher, encodeCtrl(sidBytes, {
         type: "open",
         webrtc: tryWebRTC,
       }));
@@ -1181,7 +1483,7 @@ export async function createJsEngine({
           pc.onicecandidate = (event) => {
             if (!event.candidate || stream.closed) return;
             try {
-              sendEncrypted(client, target.pubKey, cipher, encodeCtrl(sidBytes, {
+              sendEncrypted(client, targetPub, cipher, encodeCtrl(sidBytes, {
                 type: "ice",
                 candidate: event.candidate.toJSON(),
               }));
@@ -1215,7 +1517,7 @@ export async function createJsEngine({
             .then((offer) => pc.setLocalDescription(offer))
             .then(() => {
               if (stream.closed) { finish(); return; }
-              sendEncrypted(client, target.pubKey, cipher, encodeCtrl(sidBytes, {
+              sendEncrypted(client, targetPub, cipher, encodeCtrl(sidBytes, {
                 type: "offer",
                 sdp: pc.localDescription.toJSON(),
               }));
@@ -1229,12 +1531,17 @@ export async function createJsEngine({
 
     close() {
       closed = true;
+      pakeSeq += 1;
       for (const s of Array.from(sessions.values())) {
         try { void s.stream.close(); } catch {}
       }
       sessions.clear();
       try { listenDerp?.close(); } catch {}
       listenDerp = null;
+      try { pakeDerp?.close(); } catch {}
+      pakeDerp = null;
+      pakePending.clear();
+      pakeCiphers.clear();
       for (const client of dialClients.values()) {
         try { client.close(); } catch {}
       }

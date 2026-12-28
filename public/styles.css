@@ -310,6 +310,46 @@ code, .mono {
   margin-top: 14px;
 }
 
+.code-block {
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.code-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pairing-code {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  font: 600 13.5px/1 var(--mono);
+  letter-spacing: -0.01em;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: all;
+}
+
+.code-row .btn-sm {
+  height: 32px;
+}
+
+.btn-icon-sq {
+  width: 32px;
+  padding: 0;
+}
+
 .address-box {
   border: 1px solid var(--border);
   border-radius: 8px;
