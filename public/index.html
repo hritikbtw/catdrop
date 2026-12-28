@@ -143,6 +143,16 @@
         <span>They'll appear right in the chat</span>
       </div>
 
+      <div class="disconnected-bar" id="disconnected-bar" hidden>
+        <div class="disconnected-inner">
+          <span class="disconnected-text" id="disconnected-text">Peer disconnected.</span>
+          <div class="disconnected-actions">
+            <button type="button" class="btn btn-sm btn-primary" id="reconnect-btn" hidden>Reconnect</button>
+            <button type="button" class="btn btn-sm" id="new-session-btn">New session</button>
+          </div>
+        </div>
+      </div>
+
       <form class="chat-composer" id="chat-composer" autocomplete="off">
         <div class="composer-inner">
           <input type="file" id="file-input" multiple hidden>
@@ -157,16 +167,6 @@
           </div>
         </div>
       </form>
-
-      <div class="disconnected-bar" id="disconnected-bar" hidden>
-        <div class="disconnected-inner">
-          <span class="disconnected-text" id="disconnected-text">Peer disconnected.</span>
-          <div class="disconnected-actions">
-            <button type="button" class="btn btn-sm btn-primary" id="reconnect-btn" hidden>Reconnect</button>
-            <button type="button" class="btn btn-sm" id="new-session-btn">New session</button>
-          </div>
-        </div>
-      </div>
     </main>
 
     <footer class="footer" id="footer">

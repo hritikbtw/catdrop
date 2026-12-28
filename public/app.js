@@ -445,8 +445,10 @@ function syncView() {
   ui.shell.classList.toggle("in-session", showSession);
   ui.pairView.hidden = showSession;
   ui.sessionView.hidden = !showSession;
+  const canQueue = !paired && sessionEnded && Boolean(lastPeerAddress);
   ui.disconnectBtn.hidden = !paired;
-  ui.chatComposer.hidden = !paired;
+  ui.chatComposer.hidden = !paired && !canQueue;
+  ui.msgInput.placeholder = paired ? "Message" : "Message (queued)";
   ui.disconnectedBar.hidden = !sessionEnded || paired;
   ui.disconnectedText.textContent = disconnectedLabel;
   ui.reconnectBtn.hidden = !sessionEnded || paired || !lastPeerAddress;
@@ -459,6 +461,7 @@ function syncView() {
   const peerKey = paired ? session.peerNodeKey : lastPeerNodeKey;
   if (ui.detailPeer) ui.detailPeer.textContent = peerKey ? formatPeerShort(peerKey) : "-";
   syncViewportHeight();
+  autoGrowComposer();
   updateConnectButton();
   updateEngineUI();
   updateTransferCounts();
@@ -982,7 +985,7 @@ function appendTimelineRow(item, rowEl, shouldStick) {
 function renderMsgStatusIcon(item) {
   if (item.dir !== "out") return "";
   if (item.state === "sent") return ICONS.checkSmall;
-  if (item.state === "sending") return ICONS.clockSmall;
+  if (item.state === "sending" || item.state === "queued") return ICONS.clockSmall;
   return "";
 }
 
@@ -1052,6 +1055,11 @@ function addTextMessage(item) {
 
   wrap.append(bubble, copyBtn);
 
+  const queuedRow = document.createElement("div");
+  queuedRow.className = "msg-queued-row";
+  queuedRow.textContent = "Queued · sends on reconnect";
+  queuedRow.hidden = item.state !== "queued";
+
   const errRow = document.createElement("div");
   errRow.className = "msg-error-row";
   errRow.hidden = item.state !== "error";
@@ -1070,8 +1078,8 @@ function addTextMessage(item) {
   });
   errRow.append(errLabel, retryBtn);
 
-  row.append(wrap, errRow);
-  item.refs = { root: row, bubble, time, statusIcon, errRow, errLabel, retryBtn };
+  row.append(wrap, queuedRow, errRow);
+  item.refs = { root: row, bubble, time, statusIcon, queuedRow, errRow, errLabel, retryBtn };
   appendTimelineRow(item, row, stick);
 }
 
@@ -1084,6 +1092,9 @@ function updateTextMessage(item) {
     const html = renderMsgStatusIcon(item);
     refs.statusIcon.innerHTML = html;
     refs.statusIcon.hidden = !html;
+  }
+  if (refs.queuedRow) {
+    refs.queuedRow.hidden = item.state !== "queued";
   }
   if (refs.errRow) {
     refs.errRow.hidden = item.state !== "error";
@@ -1362,6 +1373,12 @@ class PairedSession {
     this.conn.onDerpReconnect = () => {
       if (!this.closed) {
         void this.sendFrame(F_PING, 0).catch(() => {});
+        const now = performance.now();
+        for (const entry of this.unackedTexts.values()) {
+          entry.sentAt = now;
+          entry.retries = 0;
+          this.writeTextFrame(entry.item);
+        }
       }
     };
   }
@@ -1388,8 +1405,13 @@ class PairedSession {
         if (now - entry.sentAt < MSG_RETRY_MS) continue;
         if (entry.retries >= MSG_MAX_RETRIES) {
           this.unackedTexts.delete(msgId);
-          entry.item.state = "error";
-          entry.item.error = "No reply";
+          if (currentTransportState() === "connecting") {
+            entry.item.state = "queued";
+            entry.item.error = null;
+          } else {
+            entry.item.state = "error";
+            entry.item.error = "No reply";
+          }
           updateTextMessage(entry.item);
           continue;
         }
@@ -1417,8 +1439,8 @@ class PairedSession {
     }));
     void this.sendFrame(F_TEXT, item.msgId, payload).catch((err) => {
       if (this.closed) {
-        item.state = "error";
-        item.error = "Disconnected";
+        item.state = "queued";
+        item.error = null;
         updateTextMessage(item);
       } else if (!this.unackedTexts.has(item.msgId)) {
         item.state = "error";
@@ -2498,8 +2520,8 @@ class PairedSession {
     this.activeOutgoing.length = 0;
     for (const entry of this.unackedTexts.values()) {
       if (entry.item.state === "sending") {
-        entry.item.state = "error";
-        entry.item.error = "Disconnected";
+        entry.item.state = "queued";
+        entry.item.error = null;
         updateTextMessage(entry.item);
       }
     }
@@ -3138,6 +3160,72 @@ ui.disconnectBtn.addEventListener("click", () => {
   if (session) void session.disconnect();
 });
 
+function canQueueOffline() {
+  return Boolean(!session && sessionEnded && lastPeerAddress);
+}
+
+function queueOfflineText(rawText) {
+  const text = String(rawText ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!text) return;
+  if (text.length > MAX_TEXT_LEN) {
+    showAlert(`Message is too long (max ${Math.round(MAX_TEXT_LEN / 1024)} KB).`);
+    return;
+  }
+  const item = {
+    kind: "text",
+    dir: "out",
+    msgId: nextMsgId++,
+    text,
+    ts: Date.now(),
+    state: "queued",
+    error: null,
+    refs: null,
+  };
+  addTextMessage(item);
+}
+
+async function queueOfflineFile(file) {
+  if (!canQueueOffline()) return;
+  const fileId = nextFileId++;
+  const tid = makeTransferId();
+  const ts = Date.now();
+  const previewUrl = isImageType(file.type, file.name) ? URL.createObjectURL(file) : null;
+  const item = {
+    kind: "file",
+    dir: "out",
+    fileId,
+    tid,
+    gen: 0,
+    file,
+    name: file.name || "file",
+    size: file.size,
+    type: file.type || "application/octet-stream",
+    thumb: null,
+    previewUrl,
+    previewFailed: false,
+    ts,
+    state: "waiting",
+    transferred: 0,
+    ackBytes: 0,
+    rate: 0,
+    elapsedMs: 0,
+    error: null,
+    pauseReason: "",
+    manualPause: false,
+    autoResume: true,
+    startedAt: 0,
+    lastUi: 0,
+    refs: null,
+  };
+  addTransferRow(item);
+  try {
+    const thumb = await generateThumbnail(file);
+    if (thumb && item.state === "waiting") {
+      item.thumb = thumb;
+    }
+  } catch {}
+}
+
 function autoGrowComposer() {
   if (!ui.msgInput.value) {
     ui.msgInput.style.height = "";
@@ -3145,14 +3233,19 @@ function autoGrowComposer() {
     ui.msgInput.style.height = "auto";
     ui.msgInput.style.height = `${Math.max(34, Math.min(128, ui.msgInput.scrollHeight))}px`;
   }
-  ui.sendBtn.disabled = !session || !ui.msgInput.value.trim();
+  ui.sendBtn.disabled = (!session && !canQueueOffline()) || !ui.msgInput.value.trim();
 }
 
 function submitChatMessage() {
-  if (!session) return;
   const text = ui.msgInput.value;
   if (!text.trim()) return;
-  void session.sendText(text);
+  if (session && !session.closed) {
+    void session.sendText(text);
+  } else if (canQueueOffline()) {
+    queueOfflineText(text);
+  } else {
+    return;
+  }
   ui.msgInput.value = "";
   autoGrowComposer();
   ui.msgInput.focus();
@@ -3186,8 +3279,11 @@ if (window.visualViewport) {
 ui.attachBtn.addEventListener("click", () => ui.fileInput.click());
 
 ui.fileInput.addEventListener("change", () => {
-  if (session && ui.fileInput.files?.length) {
-    for (const file of ui.fileInput.files) void session.offerFile(file);
+  if (ui.fileInput.files?.length) {
+    for (const file of ui.fileInput.files) {
+      if (session && !session.closed) void session.offerFile(file);
+      else if (canQueueOffline()) void queueOfflineFile(file);
+    }
   }
   ui.fileInput.value = "";
 });
@@ -3210,16 +3306,16 @@ ui.newSessionBtn.addEventListener("click", () => {
 });
 
 function setDropDragging(active) {
-  ui.dropOverlay.hidden = !(active && session);
+  ui.dropOverlay.hidden = !(active && (session || canQueueOffline()));
 }
 window.addEventListener("dragenter", (e) => {
-  if (!session || !e.dataTransfer?.types?.includes("Files")) return;
+  if ((!session && !canQueueOffline()) || !e.dataTransfer?.types?.includes("Files")) return;
   e.preventDefault();
   dragDepth += 1;
   setDropDragging(true);
 });
 window.addEventListener("dragover", (e) => {
-  if (!session || !e.dataTransfer?.types?.includes("Files")) return;
+  if ((!session && !canQueueOffline()) || !e.dataTransfer?.types?.includes("Files")) return;
   e.preventDefault();
 });
 window.addEventListener("dragleave", () => {
@@ -3231,8 +3327,11 @@ ui.sessionView.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   setDropDragging(false);
-  if (session && e.dataTransfer?.files?.length) {
-    for (const file of e.dataTransfer.files) void session.offerFile(file);
+  if (e.dataTransfer?.files?.length) {
+    for (const file of e.dataTransfer.files) {
+      if (session && !session.closed) void session.offerFile(file);
+      else if (canQueueOffline()) void queueOfflineFile(file);
+    }
   }
 });
 window.addEventListener("drop", (e) => {
@@ -3241,15 +3340,18 @@ window.addEventListener("drop", (e) => {
   setDropDragging(false);
 });
 
-// Paste screenshots/files directly when paired (including inside the chat box).
+// Paste screenshots/files directly when paired or queued in session (including inside the chat box).
 window.addEventListener("paste", (e) => {
-  if (!session) return;
+  if (!session && !canQueueOffline()) return;
   const target = e.target;
   if (target?.tagName === "INPUT" || (target?.tagName === "TEXTAREA" && target !== ui.msgInput)) return;
   const files = Array.from(e.clipboardData?.files || []);
   if (!files.length) return;
   e.preventDefault();
-  for (const file of files) void session.offerFile(file);
+  for (const file of files) {
+    if (session && !session.closed) void session.offerFile(file);
+    else if (canQueueOffline()) void queueOfflineFile(file);
+  }
 });
 
 ui.saveAllBtn.addEventListener("click", async () => {
