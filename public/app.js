@@ -21,9 +21,11 @@ const F_MSG_ACK = 0x0a;
 const F_PING = 0x0b;
 const F_PONG = 0x0c;
 
-const CHUNK_SIZE_FAST = 64 * 1024;
-const CHUNK_SIZE_DERP = 16 * 1024;
+const CHUNK_SIZE_FAST = 256 * 1024;
+const CHUNK_SIZE_DERP = 30 * 1024;
 const MAX_FRAME_LEN = 1024 * 1024;
+const SMALL_FILE_PRIORITY_BYTES = 256 * 1024;
+const MAX_INCOMING_PENDING_WRITE = 8 * 1024 * 1024;
 const MAX_TEXT_LEN = 64 * 1024;
 const DIAL_TIMEOUT_MS = 90_000;
 const MSG_RETRY_MS = 2500;
@@ -266,6 +268,23 @@ class StreamReader {
   }
   async readExact(count) {
     if (count === 0) return new Uint8Array(0);
+    if (!(await this.fill())) return null;
+    const avail = this.chunk.length - this.offset;
+    if (avail >= count) {
+      if (this.offset === 0 && avail === count) {
+        const whole = this.chunk;
+        this.chunk = null;
+        this.offset = 0;
+        return whole;
+      }
+      const view = this.chunk.subarray(this.offset, this.offset + count);
+      this.offset += count;
+      if (this.offset >= this.chunk.length) {
+        this.chunk = null;
+        this.offset = 0;
+      }
+      return view;
+    }
     const out = new Uint8Array(count);
     let filled = 0;
     while (filled < count) {
@@ -1034,11 +1053,16 @@ class PairedSession {
     this.reader = reader;
     this.peerNodeKey = conn.peerNodeKey;
     this.closed = false;
-    this.writeChain = Promise.resolve();
     this.outgoing = new Map(); // fileId -> item
     this.incoming = new Map(); // fileId -> item
     this.unackedTexts = new Map(); // msgId -> { item, sentAt, retries }
-    this.sendQueue = Promise.resolve();
+    this.priorityQueue = []; // [{ packet, resolve, reject }]
+    this.activeOutgoing = []; // items currently streaming F_DATA
+    this.rrCursor = 0;
+    this.pumpRunning = false;
+    this.pumpQueued = false;
+    this._sendBuf = new Uint8Array(9 + CHUNK_SIZE_FAST);
+    this._sendView = new DataView(this._sendBuf.buffer);
     this.lastRecvAt = performance.now();
     this.heartbeatTimer = null;
     this.retryTimer = null;
@@ -1098,6 +1122,15 @@ class PairedSession {
     });
   }
 
+  retryText(item) {
+    if (this.closed || !item || item.kind !== "text" || item.dir !== "out") return;
+    item.state = "sending";
+    item.error = null;
+    updateTextMessage(item);
+    this.unackedTexts.set(item.msgId, { item, sentAt: performance.now(), retries: 0 });
+    this.writeTextFrame(item);
+  }
+
   flushPendingTexts() {
     // Re-send any unacked or failed outgoing text messages from earlier in the same-peer chat.
     const now = performance.now();
@@ -1112,15 +1145,172 @@ class PairedSession {
     }
   }
 
-  sendFrame(type, fileId, payload) {
+  schedulePump() {
+    if (this.closed || this.pumpRunning || this.pumpQueued) return;
+    this.pumpQueued = true;
+    queueMicrotask(() => {
+      this.pumpQueued = false;
+      if (!this.closed && !this.pumpRunning) {
+        void this.pump();
+      }
+    });
+  }
+
+  startPrefetch(item, chunkSize) {
+    if (!item || item.prefetch || item.sendDone || item.state !== "sending") return;
+    const off = item.sendOff;
+    if (off >= item.size) return;
+    const end = Math.min(off + chunkSize, item.size);
+    item.prefetchOff = off;
+    item.prefetch = item.file.slice(off, end).arrayBuffer();
+  }
+
+  pickNextOutgoing() {
+    // Drop completed/cancelled items.
+    for (let i = this.activeOutgoing.length - 1; i >= 0; i--) {
+      const it = this.activeOutgoing[i];
+      if (it.state !== "sending" || it.sendDone) {
+        this.activeOutgoing.splice(i, 1);
+      }
+    }
+    if (!this.activeOutgoing.length) return null;
+
+    // Small-file fast lane: shortest remaining <= 256 KB jumps ahead of large transfers.
+    let bestSmall = null;
+    let bestRem = Infinity;
+    for (const it of this.activeOutgoing) {
+      const rem = it.size - it.sendOff;
+      if (rem <= SMALL_FILE_PRIORITY_BYTES && rem < bestRem) {
+        bestRem = rem;
+        bestSmall = it;
+      }
+    }
+    if (bestSmall) return bestSmall;
+
+    // Large files share the wire round-robin by chunk quantum.
+    const idx = this.rrCursor % this.activeOutgoing.length;
+    this.rrCursor = (idx + 1) % this.activeOutgoing.length;
+    return this.activeOutgoing[idx];
+  }
+
+  async drainPriority() {
+    while (this.priorityQueue.length && !this.closed) {
+      const entry = this.priorityQueue.shift();
+      try {
+        await this.conn.write(entry.packet, { priority: entry.priority !== false });
+        entry.resolve();
+      } catch (err) {
+        entry.reject(err);
+      }
+    }
+  }
+
+  async pump() {
+    if (this.pumpRunning) return;
+    this.pumpRunning = true;
+    try {
+      while (!this.closed) {
+        if (this.priorityQueue.length) {
+          await this.drainPriority();
+          continue;
+        }
+        const item = this.pickNextOutgoing();
+        if (!item) break;
+        const chunkSize = currentTransportState() === "derp" ? CHUNK_SIZE_DERP : CHUNK_SIZE_FAST;
+        try {
+          if (item.size === 0) {
+            item.sendDone = true;
+            await this.conn.write(packFrame(F_DATA, item.fileId, new Uint8Array(0)));
+            continue;
+          }
+          // Fetch current chunk (using in-flight prefetch when aligned).
+          let buf;
+          if (item.prefetch && item.prefetchOff === item.sendOff) {
+            const p = item.prefetch;
+            item.prefetch = null;
+            buf = await p;
+          } else {
+            const end = Math.min(item.sendOff + chunkSize, item.size);
+            item.prefetch = null;
+            buf = await item.file.slice(item.sendOff, end).arrayBuffer();
+          }
+          if (this.closed || item.state !== "sending") continue;
+
+          // If a control frame arrived while reading from disk, flush it first.
+          if (this.priorityQueue.length) {
+            await this.drainPriority();
+            if (this.closed || item.state !== "sending") continue;
+          }
+
+          const bytes = new Uint8Array(buf);
+          const nextOff = item.sendOff + bytes.length;
+          // Double-buffer: kick off next disk read while this chunk is on the wire.
+          const savedOff = item.sendOff;
+          item.sendOff = nextOff;
+          if (nextOff < item.size) {
+            this.startPrefetch(item, chunkSize);
+          }
+
+          // Reuse contiguous scratch buffer to avoid per-chunk frame allocations.
+          const frameLen = 9 + bytes.length;
+          if (this._sendBuf.length < frameLen) {
+            this._sendBuf = new Uint8Array(frameLen);
+            this._sendView = new DataView(this._sendBuf.buffer);
+          }
+          this._sendBuf[0] = F_DATA;
+          this._sendView.setUint32(1, item.fileId >>> 0, false);
+          this._sendView.setUint32(5, bytes.length, false);
+          this._sendBuf.set(bytes, 9);
+          const frame = this._sendBuf.subarray(0, frameLen);
+
+          try {
+            await this.conn.write(frame);
+          } catch (writeErr) {
+            item.sendOff = savedOff;
+            throw writeErr;
+          }
+
+          item.transferred = nextOff;
+          item.rate = item.meter.sample(nextOff);
+          const now = performance.now();
+          if (now - item.lastUi > 80 || nextOff >= item.size) {
+            item.lastUi = now;
+            updateTransferItem(item);
+          }
+          if (nextOff >= item.size) {
+            item.sendDone = true;
+          }
+        } catch (err) {
+          item.sendDone = true;
+          item.prefetch = null;
+          item.state = "error";
+          item.error = err?.message || String(err);
+          updateTransferItem(item);
+          this.outgoing.delete(item.fileId);
+          if (!this.closed) {
+            this.priorityQueue.push({
+              packet: packFrame(F_CANCEL, item.fileId, encoder.encode(JSON.stringify({ error: item.error }))),
+              resolve: () => {},
+              reject: () => {},
+            });
+          }
+        }
+      }
+    } finally {
+      this.pumpRunning = false;
+      if (!this.closed && (this.priorityQueue.length || this.activeOutgoing.length)) {
+        this.schedulePump();
+      }
+    }
+  }
+
+  sendFrame(type, fileId, payload, { priority = type !== F_DATA } = {}) {
     if (this.closed) return Promise.reject(new Error("Disconnected"));
     const packet = packFrame(type, fileId, payload);
-    const task = this.writeChain.then(() => {
-      if (this.closed) throw new Error("Disconnected");
-      return this.conn.write(packet);
+    return new Promise((resolve, reject) => {
+      this.priorityQueue.push({ packet, priority, resolve, reject });
+      this.schedulePump();
     });
-    this.writeChain = task.catch(() => {});
-    return task;
   }
 
   async startReadLoop() {
@@ -1248,6 +1438,9 @@ class PairedSession {
         error: null,
         memory: false,
         writable: null,
+        writeChain: Promise.resolve(),
+        pendingWriteBytes: 0,
+        writeError: null,
         chunks: [],
         meter: null,
         startedAt: 0,
@@ -1265,9 +1458,15 @@ class PairedSession {
       item.state = "sending";
       item.startedAt = performance.now();
       item.meter = new RateMeter();
+      item.sendOff = 0;
+      item.sendDone = false;
+      item.prefetch = null;
+      item.prefetchOff = -1;
       updateTransferItem(item);
-      // Queue sending so two large files don't fight over the same socket buffer.
-      this.sendQueue = this.sendQueue.then(() => this.streamOutgoingFile(item)).catch(() => {});
+      this.activeOutgoing.push(item);
+      const chunkSize = currentTransportState() === "derp" ? CHUNK_SIZE_DERP : CHUNK_SIZE_FAST;
+      this.startPrefetch(item, chunkSize);
+      this.schedulePump();
       return;
     }
 
@@ -1283,9 +1482,37 @@ class PairedSession {
     if (type === F_DATA) {
       const item = this.incoming.get(fileId);
       if (!item || item.state !== "receiving") return;
+      if (item.writeError) {
+        await this.failIncomingFile(item, item.writeError);
+        return;
+      }
       try {
-        if (item.writable) await item.writable.write(payload);
-        else item.chunks.push(payload);
+        if (item.writable) {
+          if (item.pendingWriteBytes >= MAX_INCOMING_PENDING_WRITE) {
+            await item.writeChain;
+            if (item.writeError) {
+              await this.failIncomingFile(item, item.writeError);
+              return;
+            }
+            if (item.state !== "receiving" || !item.writable) return;
+          }
+          const n = payload.length;
+          item.pendingWriteBytes += n;
+          item.writeChain = item.writeChain
+            .then(() => {
+              if (!item.writable || (item.state !== "receiving" && item.state !== "finishing")) return;
+              return item.writable.write(payload);
+            })
+            .catch((err) => {
+              if (!item.writeError) item.writeError = err?.message || String(err);
+            })
+            .finally(() => {
+              item.pendingWriteBytes = Math.max(0, item.pendingWriteBytes - n);
+            });
+        } else {
+          // Copy only if payload is a small view inside a much larger backing buffer.
+          item.chunks.push(payload.buffer.byteLength > payload.byteLength * 2 ? payload.slice() : payload);
+        }
         item.transferred += payload.length;
         item.rate = item.meter.sample(item.transferred);
         const now = performance.now();
@@ -1294,7 +1521,8 @@ class PairedSession {
           updateTransferItem(item);
         }
         if (item.transferred >= item.size) {
-          await this.finishIncomingFile(item);
+          item.state = "finishing";
+          void this.finishIncomingFile(item);
         }
       } catch (err) {
         await this.failIncomingFile(item, err?.message || String(err));
@@ -1315,6 +1543,8 @@ class PairedSession {
         item.state = "error";
         item.error = info?.error || "Peer failed to save file";
       }
+      item.sendDone = true;
+      item.prefetch = null;
       updateTransferItem(item);
       this.outgoing.delete(fileId);
       return;
@@ -1325,12 +1555,13 @@ class PairedSession {
       if (!item) return;
       let info = null;
       try { info = JSON.parse(decoder.decode(payload)); } catch {}
+      item.state = "error";
+      if (item.writeChain) await item.writeChain.catch(() => {});
       if (item.writable) {
         await item.writable.abort().catch(() => {});
         item.writable = null;
       }
       item.chunks = [];
-      item.state = "error";
       item.error = info?.error || "Cancelled by sender";
       updateTransferItem(item);
       this.incoming.delete(fileId);
@@ -1358,15 +1589,8 @@ class PairedSession {
       refs: null,
     };
     addTextMessage(item);
-    try {
-      await this.sendFrame(F_TEXT, msgId, encoder.encode(JSON.stringify({ id: msgId, text, ts })));
-      item.state = "sent";
-      updateTextMessage(item);
-    } catch (err) {
-      item.state = "error";
-      item.error = err?.message || String(err);
-      updateTextMessage(item);
-    }
+    this.unackedTexts.set(msgId, { item, sentAt: performance.now(), retries: 0 });
+    this.writeTextFrame(item);
   }
 
   async offerFile(file) {
@@ -1410,56 +1634,33 @@ class PairedSession {
     }
   }
 
-  async streamOutgoingFile(item) {
-    if (this.closed || item.state !== "sending") return;
-    const chunkSize = currentTransportState() === "derp" ? CHUNK_SIZE_DERP : CHUNK_SIZE_FAST;
-    try {
-      let off = 0;
-      while (off < item.size) {
-        if (this.closed || item.state !== "sending") return;
-        const end = Math.min(off + chunkSize, item.size);
-        const buf = await item.file.slice(off, end).arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        await this.sendFrame(F_DATA, item.fileId, bytes);
-        off += bytes.length;
-        item.transferred = off;
-        item.rate = item.meter.sample(off);
-        const now = performance.now();
-        if (now - item.lastUi > 80 || off === item.size) {
-          item.lastUi = now;
-          updateTransferItem(item);
-        }
-      }
-      if (item.size === 0) {
-        await this.sendFrame(F_DATA, item.fileId, new Uint8Array(0));
-      }
-    } catch (err) {
-      item.state = "error";
-      item.error = err?.message || String(err);
-      updateTransferItem(item);
-      this.outgoing.delete(item.fileId);
-      try {
-        await this.sendFrame(F_CANCEL, item.fileId, encoder.encode(JSON.stringify({ error: item.error })));
-      } catch {}
-    }
-  }
-
   async finishIncomingFile(item) {
     if (item.transferred !== item.size) {
       await this.failIncomingFile(item, `Received ${item.transferred} of ${item.size} bytes`);
       return;
     }
-    if (item.writable) {
-      await item.writable.close();
-      item.writable = null;
-    } else {
-      const blob = new Blob(item.chunks, { type: item.type });
-      item.chunks = [];
-      if (isImageType(item.type, item.name)) {
-        item.previewUrl = URL.createObjectURL(blob);
-        refreshThumb(item);
+    try {
+      if (item.writable) {
+        if (item.writeChain) await item.writeChain;
+        if (item.writeError) {
+          await this.failIncomingFile(item, item.writeError);
+          return;
+        }
+        if (item.state !== "finishing" || !item.writable) return;
+        await item.writable.close();
+        item.writable = null;
+      } else {
+        const blob = new Blob(item.chunks, { type: item.type });
+        item.chunks = [];
+        if (isImageType(item.type, item.name)) {
+          item.previewUrl = URL.createObjectURL(blob);
+          refreshThumb(item);
+        }
+        triggerDownload(blob, item.name);
       }
-      triggerDownload(blob, item.name);
+    } catch (err) {
+      await this.failIncomingFile(item, err?.message || String(err));
+      return;
     }
     item.elapsedMs = performance.now() - item.startedAt;
     item.rate = item.meter.sample(item.transferred);
@@ -1472,12 +1673,13 @@ class PairedSession {
   }
 
   async failIncomingFile(item, message) {
+    item.state = "error";
+    if (item.writeChain) await item.writeChain.catch(() => {});
     if (item.writable) {
       await item.writable.abort().catch(() => {});
       item.writable = null;
     }
     item.chunks = [];
-    item.state = "error";
     item.error = message;
     updateTransferItem(item);
     this.incoming.delete(item.fileId);
@@ -1497,6 +1699,11 @@ class PairedSession {
     this.closed = true;
     if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
     if (this.retryTimer) { clearInterval(this.retryTimer); this.retryTimer = null; }
+    for (const entry of this.priorityQueue) {
+      entry.reject(new Error("Disconnected"));
+    }
+    this.priorityQueue.length = 0;
+    this.activeOutgoing.length = 0;
     for (const entry of this.unackedTexts.values()) {
       if (entry.item.state === "sending") {
         entry.item.state = "error";
@@ -1506,6 +1713,7 @@ class PairedSession {
     }
     this.unackedTexts.clear();
     for (const item of this.outgoing.values()) {
+      item.prefetch = null;
       if (item.state === "waiting" || item.state === "sending") {
         item.state = "error";
         item.error = "Disconnected";
@@ -1516,7 +1724,7 @@ class PairedSession {
       if (item.writable) void item.writable.abort().catch(() => {});
       item.writable = null;
       item.chunks = [];
-      if (item.state === "waiting" || item.state === "receiving" || item.state === "choosing") {
+      if (item.state === "waiting" || item.state === "receiving" || item.state === "choosing" || item.state === "finishing") {
         item.state = "error";
         item.error = "Disconnected";
         updateTransferItem(item);
@@ -1565,6 +1773,9 @@ async function acceptIncomingFile(item) {
   }
 
   item.writable = writable;
+  item.writeChain = Promise.resolve();
+  item.pendingWriteBytes = 0;
+  item.writeError = null;
   item.memory = !writable;
   item.chunks = [];
   item.startedAt = performance.now();

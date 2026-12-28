@@ -37,16 +37,16 @@ const PAKE_MAX_FAILURES = 3;
 export { isPairingCode, normalizePairingCode };
 
 const SID_LEN = 16;
-const DERP_CHUNK_SIZE = 16 * 1024;
-const DERP_WINDOW = 4;
-const DERP_RETRY_MS = 900;
+const DERP_CHUNK_SIZE = 31 * 1024;
+const DERP_WINDOW = 16;
+const DERP_RETRY_MS = 450;
 const DERP_RETRY_MAX_MS = 4000;
-const DERP_MAX_RETRIES = 16;
+const DERP_MAX_RETRIES = 20;
 const DC_CHUNK_SIZE = 64 * 1024;
-const DC_BUFFERED_HIGH = 512 * 1024;
-const DC_BUFFERED_LOW = 256 * 1024;
-const INITIAL_CREDIT = 1024 * 1024;
-const REFILL_THRESHOLD = 512 * 1024;
+const DC_BUFFERED_HIGH = 1024 * 1024;
+const DC_BUFFERED_LOW = 512 * 1024;
+const INITIAL_CREDIT = 8 * 1024 * 1024;
+const REFILL_THRESHOLD = 2 * 1024 * 1024;
 const WEBRTC_WAIT_MS = 6500;
 const ICE_RESTART_GRACE_MS = 8000;
 const PEER_GONE_GRACE_MS = 30_000;
@@ -470,7 +470,7 @@ class StreamConn {
           this.handleRemoteCtrl(msg);
         } catch {}
       } else if (kind === PKT_DATA) {
-        this.pushIncoming(bytes.subarray(1));
+        this.pushIncoming(bytes.subarray(1), true);
       }
     };
     dc.onclose = () => {
@@ -485,13 +485,25 @@ class StreamConn {
     };
   }
 
-  scheduleDerpAck() {
-    if (this.derpAckTimer || this.closed) return;
+  scheduleDerpAck(force = false) {
+    if (this.closed) return;
+    this.derpUnackedRecv = (this.derpUnackedRecv || 0) + 1;
+    if (force || this.derpUnackedRecv >= 4) {
+      if (this.derpAckTimer) {
+        clearTimeout(this.derpAckTimer);
+        this.derpAckTimer = null;
+      }
+      this.derpUnackedRecv = 0;
+      try { this.sendCtrlRemote({ type: "ack", next: this.derpRecvNext }); } catch {}
+      return;
+    }
+    if (this.derpAckTimer) return;
     this.derpAckTimer = setTimeout(() => {
       this.derpAckTimer = null;
       if (this.closed) return;
+      this.derpUnackedRecv = 0;
       try { this.sendCtrlRemote({ type: "ack", next: this.derpRecvNext }); } catch {}
-    }, 10);
+    }, 4);
   }
 
   pushDerpData(body) {
@@ -503,7 +515,7 @@ class StreamConn {
     const seq = new DataView(body.buffer, body.byteOffset, 4).getUint32(0, false);
     const data = body.subarray(4);
     if (seq < this.derpRecvNext) {
-      this.scheduleDerpAck();
+      this.scheduleDerpAck(true);
       return;
     }
     if (seq === this.derpRecvNext) {
@@ -512,7 +524,7 @@ class StreamConn {
       while (this.derpOOO.has(this.derpRecvNext)) {
         const nextData = this.derpOOO.get(this.derpRecvNext);
         this.derpOOO.delete(this.derpRecvNext);
-        this.pushIncoming(nextData);
+        this.pushIncoming(nextData, true);
         this.derpRecvNext += 1;
       }
       if (this.derpFinSeq !== null && this.derpRecvNext === this.derpFinSeq) {
@@ -560,8 +572,8 @@ class StreamConn {
     }, 150);
   }
 
-  async waitForDerpWindow() {
-    while (this.derpUnacked.size >= DERP_WINDOW) {
+  async waitForDerpWindow(maxWindow = DERP_WINDOW) {
+    while (this.derpUnacked.size >= maxWindow) {
       if (this.closed) throw this.failError || new Error("Connection closed");
       await new Promise((resolve, reject) => {
         this.derpWindowWaiters.push({ resolve, reject });
@@ -649,16 +661,16 @@ class StreamConn {
     }
   }
 
-  pushIncoming(bytes) {
+  pushIncoming(bytes, owned = false) {
     if (this.closed || !bytes.length) return;
     this.clearPeerGoneTimer();
-    const copy = bytes.slice();
+    const out = owned ? bytes : bytes.slice();
     if (this.recvWaiters.length) {
       const waiter = this.recvWaiters.shift();
-      this.consumeCredit(copy.length);
-      waiter.resolve(copy);
+      this.consumeCredit(out.length);
+      waiter.resolve(out);
     } else {
-      this.recvQueue.push(copy);
+      this.recvQueue.push(out);
     }
   }
 
@@ -731,20 +743,25 @@ class StreamConn {
     });
   }
 
-  async write(bytes) {
+  async write(bytes, { priority = false } = {}) {
     if (this.closed || this.localFin) throw new Error("Stream is closed for writing");
     const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     let off = 0;
     while (off < data.length) {
       const useDC = this.dcHealthy();
       const chunkMax = useDC ? DC_CHUNK_SIZE : DERP_CHUNK_SIZE;
-      const take = await this.waitForCredit(Math.min(chunkMax, data.length - off));
+      const take = priority
+        ? Math.min(chunkMax, data.length - off)
+        : await this.waitForCredit(Math.min(chunkMax, data.length - off));
       const slice = data.subarray(off, off + take);
       let sentViaDC = false;
       if (useDC && this.dcHealthy()) {
-        await this.waitForDataChannelDrain();
+        if (!priority) await this.waitForDataChannelDrain();
         if (this.dcHealthy()) {
-          const frame = new Uint8Array(1 + slice.length);
+          if (!this._dcFrameBuf || this._dcFrameBuf.length < 1 + DC_CHUNK_SIZE) {
+            this._dcFrameBuf = new Uint8Array(1 + DC_CHUNK_SIZE);
+          }
+          const frame = this._dcFrameBuf.subarray(0, 1 + slice.length);
           frame[0] = PKT_DATA;
           frame.set(slice, 1);
           try {
@@ -756,7 +773,7 @@ class StreamConn {
         }
       }
       if (!sentViaDC) {
-        await this.waitForDerpWindow();
+        await this.waitForDerpWindow(priority ? DERP_WINDOW + 16 : DERP_WINDOW);
         if (this.closed) throw this.failError || new Error("Connection closed");
         const copy = slice.slice();
         this.sendDerpReliable((seq) => this.sendDataRemote(seq, copy));
