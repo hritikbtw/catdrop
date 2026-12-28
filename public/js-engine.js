@@ -839,11 +839,52 @@ export async function createJsEngine({
   function startStatsLoop(stream, pc) {
     const update = async () => {
       if (stream.closed || !stream.usingDC) return;
+      if (pc.connectionState && pc.connectionState !== "connected") return;
       const stats = await readPeerStats(pc, stream.peerNodeKey);
-      if (stats && !stream.closed && stream.usingDC) setPeerState(stream.peerNodeKey, stats);
+      if (stats && !stream.closed && stream.usingDC && (!pc.connectionState || pc.connectionState === "connected")) {
+        setPeerState(stream.peerNodeKey, stats);
+      }
     };
     void update();
     stream.statsTimer = setInterval(() => { void update(); }, 2500);
+  }
+
+  // Detect silent mobile WebRTC drops even when DataChannel.readyState stays "open".
+  function watchPeerConnection(stream, pc, peerNodeKey, onPreOpenFail) {
+    let graceTimer = null;
+    const clearGrace = () => {
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+    };
+    pc.onconnectionstatechange = () => {
+      if (stream.closed) { clearGrace(); return; }
+      const st = pc.connectionState;
+      if (!stream.usingDC) {
+        if (st === "failed" || st === "closed") onPreOpenFail?.();
+        return;
+      }
+      if (st === "connected") {
+        clearGrace();
+        void readPeerStats(pc, peerNodeKey).then((stats) => {
+          if (stats && !stream.closed && stream.usingDC) setPeerState(peerNodeKey, stats);
+        });
+      } else if (st === "disconnected") {
+        setPeerState(peerNodeKey, { state: "connecting" });
+        if (!graceTimer) {
+          graceTimer = setTimeout(() => {
+            graceTimer = null;
+            if (!stream.closed && pc.connectionState !== "connected") {
+              stream.fail(new Error("WebRTC connection lost (peer went offline or backgrounded)"));
+            }
+          }, 5000);
+        }
+      } else if (st === "failed" || st === "closed") {
+        clearGrace();
+        stream.fail(new Error("WebRTC connection lost (peer went offline or backgrounded)"));
+      }
+    };
   }
 
   function getServerCipherForPeer(senderPub) {
@@ -955,6 +996,9 @@ export async function createJsEngine({
         const pc = new RTCPeerConnection(makeIceConfig());
         stream.pc = pc;
         setupReceiverIce(stream, pc, derp, session.peerPub, cipher);
+        watchPeerConnection(stream, pc, peerNodeKey, () => {
+          if (!stream.usingDC) setPeerState(peerNodeKey, { state: "derp" });
+        });
         await pc.setRemoteDescription(msg.sdp);
         for (const c of session.pendingCandidates) {
           await pc.addIceCandidate(c).catch(() => {});
@@ -966,12 +1010,6 @@ export async function createJsEngine({
           type: "answer",
           sdp: pc.localDescription.toJSON(),
         }));
-        pc.onconnectionstatechange = () => {
-          if (stream.closed) return;
-          if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
-            if (!stream.usingDC) setPeerState(peerNodeKey, { state: "derp" });
-          }
-        };
       } catch {
         setPeerState(peerNodeKey, { state: "derp" });
       }
@@ -1489,9 +1527,7 @@ export async function createJsEngine({
               }));
             } catch {}
           };
-          pc.onconnectionstatechange = () => {
-            if (pc.connectionState === "failed") finish("derp");
-          };
+          watchPeerConnection(stream, pc, peerNodeKey, () => finish("derp"));
 
           session.onAnswerDeclined = answerDeclined;
           session.onAnswer = async (sdp) => {
