@@ -26,6 +26,25 @@ const decoder = new TextDecoder();
 
 const $ = (id) => document.getElementById(id);
 
+const ICONS = {
+  copy: `<svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  check: `<svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  download: `<svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  arrowOut: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  arrowIn: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 7 7 17M17 17H7V7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  file: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 2v4a2 2 0 0 0 2 2h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>`,
+  fileText: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 2v4a2 2 0 0 0 2 2h4M10 13h4M10 17h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  fileCode: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m10 13-2 2 2 2m4-4 2 2-2 2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  fileArchive: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 2v4a2 2 0 0 0 2 2h4M10 10h2M10 14h2M10 18h2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  image: `<svg viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="9" cy="9" r="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  video: `<svg viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M7 3v18M17 3v18M3 12h18" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>`,
+  audio: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="18" cy="16" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>`,
+};
+
+const THUMB_DATA_URL_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/;
+const MAX_THUMB_LEN = 16_384;
+const MAX_THUMB_SOURCE_BYTES = 25 * 1024 * 1024;
+
 const ui = {
   pairView: $("pair-view"),
   sessionView: $("session-view"),
@@ -57,11 +76,18 @@ const ui = {
   scanStatus: $("scan-status"),
   scanClose: $("scan-close"),
   scanCancel: $("scan-cancel"),
+  previewDialog: $("preview-dialog"),
+  previewTitle: $("preview-title"),
+  previewSub: $("preview-sub"),
+  previewImg: $("preview-img"),
+  previewClose: $("preview-close"),
   dropzone: $("dropzone"),
+  dropTitle: $("drop-title"),
   fileInput: $("file-input"),
   transfersList: $("transfers-list"),
   transfersEmpty: $("transfers-empty"),
   transfersCount: $("transfers-count"),
+  saveAllBtn: $("save-all-btn"),
   clearTransfers: $("clear-transfers"),
   engineJsBtn: $("engine-js"),
   engineWasmBtn: $("engine-wasm"),
@@ -335,6 +361,117 @@ function updateConnectButton() {
   ui.peerInput.disabled = Boolean(connecting || session);
 }
 
+/* ---------- File icons & previews ---------- */
+
+function fileExtension(name) {
+  const clean = String(name || "");
+  const dot = clean.lastIndexOf(".");
+  if (dot <= 0 || dot === clean.length - 1) return "";
+  const ext = clean.slice(dot + 1).toLowerCase();
+  return ext.length <= 5 ? ext : "";
+}
+
+function isImageType(type, name) {
+  if (typeof type === "string" && type.startsWith("image/") && !type.includes("svg")) return true;
+  const ext = fileExtension(name);
+  return ["jpg", "jpeg", "png", "webp", "gif", "avif", "bmp"].includes(ext);
+}
+
+function pickFileIcon(type, name) {
+  const t = String(type || "").toLowerCase();
+  const ext = fileExtension(name);
+  if (t.startsWith("image/") || ["jpg", "jpeg", "png", "webp", "gif", "svg", "avif", "heic"].includes(ext)) return ICONS.image;
+  if (t.startsWith("video/") || ["mp4", "mkv", "webm", "mov", "avi"].includes(ext)) return ICONS.video;
+  if (t.startsWith("audio/") || ["mp3", "wav", "flac", "ogg", "m4a", "opus"].includes(ext)) return ICONS.audio;
+  if (["zip", "tar", "gz", "zst", "7z", "rar", "bz2", "xz"].includes(ext)) return ICONS.fileArchive;
+  if (["js", "ts", "mjs", "py", "go", "rs", "c", "h", "cpp", "json", "toml", "yaml", "yml", "html", "css", "sh", "md"].includes(ext)) return ICONS.fileCode;
+  if (t === "application/pdf" || t.startsWith("text/") || ["pdf", "doc", "docx", "txt", "rtf", "csv"].includes(ext)) return ICONS.fileText;
+  return ICONS.file;
+}
+
+function validateThumbDataUrl(value) {
+  if (typeof value !== "string" || value.length > MAX_THUMB_LEN) return null;
+  return THUMB_DATA_URL_RE.test(value) ? value : null;
+}
+
+async function generateThumbnail(file) {
+  if (!isImageType(file.type, file.name) || file.size > MAX_THUMB_SOURCE_BYTES) return null;
+  let bitmap = null;
+  try {
+    bitmap = await createImageBitmap(file);
+    const maxSide = 96;
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    let dataUrl = canvas.toDataURL("image/webp", 0.65);
+    if (!dataUrl.startsWith("data:image/webp")) dataUrl = canvas.toDataURL("image/jpeg", 0.65);
+    return validateThumbDataUrl(dataUrl);
+  } catch {
+    return null;
+  } finally {
+    try { bitmap?.close(); } catch {}
+  }
+}
+
+function revokeItemUrls(item) {
+  if (item.previewUrl) {
+    try { URL.revokeObjectURL(item.previewUrl); } catch {}
+    item.previewUrl = null;
+  }
+}
+
+function openPreview(item) {
+  const src = item.previewUrl || item.thumb;
+  if (!src) return;
+  ui.previewTitle.textContent = item.name;
+  ui.previewSub.textContent = fmtBytes(item.size);
+  ui.previewImg.src = src;
+  ui.previewImg.alt = item.name;
+  if (!ui.previewDialog.open) ui.previewDialog.showModal();
+}
+
+function renderThumbElement(item) {
+  const src = item.previewUrl || item.thumb;
+  const isClickable = Boolean(src);
+  const el = document.createElement(isClickable ? "button" : "div");
+  el.className = "file-thumb";
+  if (isClickable) {
+    el.type = "button";
+    el.title = "Preview image";
+    el.setAttribute("aria-label", `Preview ${item.name}`);
+    el.addEventListener("click", () => openPreview(item));
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "";
+    img.decoding = "async";
+    el.append(img);
+  } else {
+    el.innerHTML = pickFileIcon(item.type || item.file?.type, item.name);
+    const ext = fileExtension(item.name);
+    if (ext) {
+      const tag = document.createElement("span");
+      tag.className = "ext-tag";
+      tag.textContent = ext;
+      el.append(tag);
+    }
+  }
+  return el;
+}
+
+function refreshThumb(item) {
+  const refs = item.refs;
+  if (!refs?.thumb) return;
+  const next = renderThumbElement(item);
+  refs.thumb.replaceWith(next);
+  refs.thumb = next;
+}
+
 /* ---------- Transfer list UI ---------- */
 
 function transferStatusText(item) {
@@ -343,17 +480,17 @@ function transferStatusText(item) {
     switch (item.state) {
       case "waiting": return "Waiting for peer to save";
       case "sending": return `${pct}% · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)} · ${fmtRate(item.rate)}`;
-      case "done": return `Sent · ${fmtBytes(item.size)}${item.elapsedMs ? ` in ${fmtDuration(item.elapsedMs)}` : ""}`;
+      case "done": return `Sent${item.elapsedMs ? ` in ${fmtDuration(item.elapsedMs)}` : ""}`;
       case "rejected": return "Declined by peer";
       case "error": return `Failed: ${item.error || "Unknown error"}`;
       default: return item.state;
     }
   } else {
     switch (item.state) {
-      case "waiting": return "Incoming file";
+      case "waiting": return "Ready to save";
       case "choosing": return "Choose save location…";
       case "receiving": return `${pct}% · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)} · ${fmtRate(item.rate)}${item.memory ? " · memory" : ""}`;
-      case "done": return `Saved · ${fmtBytes(item.transferred)}${item.elapsedMs ? ` in ${fmtDuration(item.elapsedMs)}` : ""}`;
+      case "done": return `Saved${item.elapsedMs ? ` in ${fmtDuration(item.elapsedMs)}` : ""}`;
       case "error": return `Failed: ${item.error || "Unknown error"}`;
       default: return item.state;
     }
@@ -366,6 +503,9 @@ function updateTransferCounts() {
   ui.transfersList.hidden = transfers.length === 0;
   const finished = transfers.some((t) => t.state === "done" || t.state === "error" || t.state === "rejected");
   ui.clearTransfers.hidden = !finished;
+  const waitingIn = transfers.filter((t) => t.dir === "in" && t.state === "waiting").length;
+  ui.saveAllBtn.hidden = waitingIn < 2;
+  if (waitingIn >= 2) ui.saveAllBtn.querySelector("span").textContent = `Save all (${waitingIn})`;
 }
 
 function addTransferRow(item) {
@@ -378,48 +518,25 @@ function addTransferRow(item) {
   const row = document.createElement("div");
   row.className = "file-row";
 
+  const thumb = renderThumbElement(item);
+
   const main = document.createElement("div");
   main.className = "file-main";
 
-  const nameRow = document.createElement("div");
-  nameRow.className = "file-name-row";
-  const dirMark = document.createElement("span");
-  dirMark.className = "dir-mark";
-  dirMark.textContent = item.dir === "in" ? "↓" : "↑";
-  dirMark.setAttribute("aria-label", item.dir === "in" ? "Incoming" : "Outgoing");
   const name = document.createElement("div");
   name.className = "file-name";
   name.textContent = item.name;
-  nameRow.append(dirMark, name);
 
   const meta = document.createElement("div");
   meta.className = "file-meta";
+  const dirPill = document.createElement("span");
+  dirPill.className = "dir-pill";
+  dirPill.innerHTML = `${item.dir === "in" ? ICONS.arrowIn : ICONS.arrowOut}<span>${item.dir === "in" ? "Received" : "Sent"}</span>`;
+  const dot = document.createElement("span");
+  dot.textContent = "·";
   const size = document.createElement("span");
   size.textContent = fmtBytes(item.size);
-  meta.append(size);
-  main.append(nameRow, meta);
-
-  const actions = document.createElement("div");
-  actions.className = "file-actions";
-
-  let saveBtn = null;
-  let discardBtn = null;
-  if (item.dir === "in") {
-    saveBtn = document.createElement("button");
-    saveBtn.type = "button";
-    saveBtn.className = "btn btn-sm btn-primary";
-    saveBtn.textContent = "Save";
-    saveBtn.addEventListener("click", () => { void acceptIncomingFile(item); });
-
-    discardBtn = document.createElement("button");
-    discardBtn.type = "button";
-    discardBtn.className = "text-btn subtle";
-    discardBtn.textContent = "Discard";
-    discardBtn.addEventListener("click", () => { void rejectIncomingFile(item); });
-    actions.append(saveBtn, discardBtn);
-  }
-
-  row.append(main, actions);
+  meta.append(dirPill, dot, size);
 
   const progress = document.createElement("div");
   progress.className = "progress";
@@ -430,8 +547,38 @@ function addTransferRow(item) {
   const status = document.createElement("div");
   status.className = "file-status";
 
-  li.append(row, progress, status);
-  item.refs = { root: li, bar, status, saveBtn, discardBtn };
+  main.append(name, meta, progress, status);
+
+  const actions = document.createElement("div");
+  actions.className = "file-actions";
+
+  let saveBtn = null;
+  let discardBtn = null;
+  if (item.dir === "in") {
+    saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn btn-sm btn-primary";
+    saveBtn.innerHTML = `${ICONS.download}<span>Save</span>`;
+    saveBtn.addEventListener("click", () => { void acceptIncomingFile(item); });
+
+    discardBtn = document.createElement("button");
+    discardBtn.type = "button";
+    discardBtn.className = "text-btn subtle";
+    discardBtn.textContent = "Discard";
+    discardBtn.addEventListener("click", () => { void rejectIncomingFile(item); });
+    actions.append(saveBtn, discardBtn);
+  }
+
+  const doneIcon = document.createElement("span");
+  doneIcon.className = "status-icon";
+  doneIcon.innerHTML = ICONS.check;
+  doneIcon.hidden = true;
+  doneIcon.setAttribute("aria-hidden", "true");
+  actions.append(doneIcon);
+
+  row.append(thumb, main, actions);
+  li.append(row);
+  item.refs = { root: li, thumb, bar, status, saveBtn, discardBtn, doneIcon, dirPill };
   ui.transfersList.prepend(li);
   updateTransferItem(item);
   updateTransferCounts();
@@ -444,6 +591,14 @@ function updateTransferItem(item) {
   refs.status.textContent = transferStatusText(item);
   if (refs.saveBtn) refs.saveBtn.hidden = item.state !== "waiting";
   if (refs.discardBtn) refs.discardBtn.hidden = item.state !== "waiting";
+  if (refs.doneIcon) refs.doneIcon.hidden = item.state !== "done";
+  if (refs.dirPill) {
+    const label = refs.dirPill.querySelector("span");
+    if (label) {
+      if (item.dir === "in") label.textContent = item.state === "done" ? "Received" : "Incoming";
+      else label.textContent = item.state === "done" ? "Sent" : "Sending";
+    }
+  }
   let pct = 0;
   if (item.state === "done") pct = 100;
   else if (item.size > 0) pct = Math.min(100, (item.transferred / item.size) * 100);
@@ -456,6 +611,7 @@ function clearFinishedTransfers() {
   for (let i = transfers.length - 1; i >= 0; i -= 1) {
     const t = transfers[i];
     if (t.state === "done" || t.state === "error" || t.state === "rejected") {
+      revokeItemUrls(t);
       t.refs?.root?.remove();
       transfers.splice(i, 1);
     }
@@ -530,6 +686,8 @@ class PairedSession {
         name: cleanFilename(meta.name),
         size: meta.size,
         type: typeof meta.type === "string" ? meta.type : "application/octet-stream",
+        thumb: validateThumbDataUrl(meta.thumb),
+        previewUrl: null,
         state: "waiting",
         transferred: 0,
         rate: 0,
@@ -629,12 +787,16 @@ class PairedSession {
   async offerFile(file) {
     if (this.closed) return;
     const fileId = nextFileId++;
+    const previewUrl = isImageType(file.type, file.name) ? URL.createObjectURL(file) : null;
     const item = {
       dir: "out",
       fileId,
       file,
       name: file.name || "file",
       size: file.size,
+      type: file.type || "application/octet-stream",
+      thumb: null,
+      previewUrl,
       state: "waiting",
       transferred: 0,
       rate: 0,
@@ -647,7 +809,10 @@ class PairedSession {
     this.outgoing.set(fileId, item);
     addTransferRow(item);
     try {
-      const meta = { name: item.name, size: item.size, type: file.type || "application/octet-stream" };
+      const thumb = await generateThumbnail(file);
+      if (this.closed) return;
+      const meta = { name: item.name, size: item.size, type: item.type };
+      if (thumb) meta.thumb = thumb;
       await this.sendFrame(F_OFFER, fileId, encoder.encode(JSON.stringify(meta)));
     } catch (err) {
       item.state = "error";
@@ -702,6 +867,10 @@ class PairedSession {
     } else {
       const blob = new Blob(item.chunks, { type: item.type });
       item.chunks = [];
+      if (isImageType(item.type, item.name)) {
+        item.previewUrl = URL.createObjectURL(blob);
+        refreshThumb(item);
+      }
       triggerDownload(blob, item.name);
     }
     item.elapsedMs = performance.now() - item.startedAt;
@@ -810,6 +979,7 @@ async function acceptIncomingFile(item) {
 async function rejectIncomingFile(item) {
   if (!session || item.state !== "waiting") return;
   session.incoming.delete(item.fileId);
+  revokeItemUrls(item);
   item.refs?.root?.remove();
   const idx = transfers.indexOf(item);
   if (idx >= 0) transfers.splice(idx, 1);
@@ -824,7 +994,10 @@ function attachSession(conn, reader) {
   }
   clearAlert();
   // Clear finished items from any prior session; keep fresh room clean.
-  for (const t of transfers) t.refs?.root?.remove();
+  for (const t of transfers) {
+    revokeItemUrls(t);
+    t.refs?.root?.remove();
+  }
   transfers.length = 0;
   updateTransferCounts();
 
@@ -1104,43 +1277,57 @@ async function boot(mode = engineMode) {
 const copyTimers = new WeakMap();
 function flashButton(btn, label, ok = true) {
   const span = btn.querySelector("span");
+  const svg = btn.querySelector("svg");
   if (!span) return;
   if (!btn.dataset.origLabel) btn.dataset.origLabel = span.textContent;
+  if (svg && !btn.dataset.origIcon) btn.dataset.origIcon = svg.outerHTML;
   const prev = copyTimers.get(btn);
   if (prev) clearTimeout(prev);
   span.textContent = label;
+  if (svg && ok) svg.outerHTML = ICONS.check;
   btn.dataset.copied = ok ? "true" : "false";
   ui.copyNote.textContent = label;
   copyTimers.set(btn, setTimeout(() => {
     span.textContent = btn.dataset.origLabel;
+    const curSvg = btn.querySelector("svg");
+    if (curSvg && btn.dataset.origIcon) curSvg.outerHTML = btn.dataset.origIcon;
     delete btn.dataset.copied;
     ui.copyNote.textContent = "";
     copyTimers.delete(btn);
   }, 1800));
 }
 
-ui.alertClose.addEventListener("click", clearAlert);
-
-ui.copyCode.addEventListener("click", async () => {
+async function copyPairingCode(flashTarget) {
   const code = runtime?.pairingCode;
   if (!code) return;
   try {
     await navigator.clipboard.writeText(code);
     flashButton(ui.copyCode, "Copied");
+    if (flashTarget === ui.pairingCode) {
+      ui.pairingCode.dataset.copied = "true";
+      setTimeout(() => { delete ui.pairingCode.dataset.copied; }, 1200);
+    }
   } catch {
     flashButton(ui.copyCode, "Failed", false);
   }
-});
+}
+
+ui.alertClose.addEventListener("click", clearAlert);
+
+ui.copyCode.addEventListener("click", () => { void copyPairingCode(ui.copyCode); });
+ui.pairingCode.addEventListener("click", () => { void copyPairingCode(ui.pairingCode); });
 
 ui.rotateCode.addEventListener("click", async () => {
   if (!runtime?.rotatePairingCode) return;
   ui.rotateCode.disabled = true;
+  ui.rotateCode.classList.add("spinning");
   ui.pairingCode.textContent = "…";
   try {
     await runtime.rotatePairingCode();
   } catch (err) {
     showAlert(`Could not rotate code: ${err?.message || err}`);
   } finally {
+    ui.rotateCode.classList.remove("spinning");
     ui.rotateCode.disabled = false;
   }
 });
@@ -1191,11 +1378,16 @@ ui.dropzone.addEventListener("keydown", (e) => {
 });
 
 let dragDepth = 0;
+const DEFAULT_DROP_HTML = ui.dropTitle.innerHTML;
+function setDropDragging(active) {
+  ui.dropzone.classList.toggle("dragging", active);
+  ui.dropTitle.innerHTML = active ? "Release to send" : DEFAULT_DROP_HTML;
+}
 window.addEventListener("dragenter", (e) => {
   if (!e.dataTransfer?.types?.includes("Files")) return;
   e.preventDefault();
   dragDepth += 1;
-  ui.dropzone.classList.add("dragging");
+  setDropDragging(true);
 });
 window.addEventListener("dragover", (e) => {
   if (!e.dataTransfer?.types?.includes("Files")) return;
@@ -1203,12 +1395,12 @@ window.addEventListener("dragover", (e) => {
 });
 window.addEventListener("dragleave", () => {
   dragDepth = Math.max(0, dragDepth - 1);
-  if (dragDepth === 0) ui.dropzone.classList.remove("dragging");
+  if (dragDepth === 0) setDropDragging(false);
 });
 ui.dropzone.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
-  ui.dropzone.classList.remove("dragging");
+  setDropDragging(false);
   if (session && e.dataTransfer?.files?.length) {
     for (const file of e.dataTransfer.files) void session.offerFile(file);
   }
@@ -1216,7 +1408,32 @@ ui.dropzone.addEventListener("drop", (e) => {
 window.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
-  ui.dropzone.classList.remove("dragging");
+  setDropDragging(false);
+});
+
+// Paste screenshots/files directly when paired.
+window.addEventListener("paste", (e) => {
+  if (!session || e.target?.tagName === "INPUT" || e.target?.tagName === "TEXTAREA") return;
+  const files = Array.from(e.clipboardData?.files || []);
+  if (!files.length) return;
+  e.preventDefault();
+  for (const file of files) void session.offerFile(file);
+});
+
+ui.saveAllBtn.addEventListener("click", async () => {
+  if (!session) return;
+  const waiting = transfers.filter((t) => t.dir === "in" && t.state === "waiting");
+  for (const item of waiting) {
+    await acceptIncomingFile(item);
+  }
+});
+
+ui.previewClose.addEventListener("click", () => ui.previewDialog.close());
+ui.previewDialog.addEventListener("click", (e) => {
+  if (e.target === ui.previewDialog) ui.previewDialog.close();
+});
+ui.previewDialog.addEventListener("close", () => {
+  ui.previewImg.removeAttribute("src");
 });
 
 ui.clearTransfers.addEventListener("click", clearFinishedTransfers);
