@@ -444,7 +444,7 @@ function syncView() {
     dragDepth = 0;
   }
   const peerKey = paired ? session.peerNodeKey : lastPeerNodeKey;
-  ui.detailPeer.textContent = peerKey ? formatPeerShort(peerKey) : "-";
+  if (ui.detailPeer) ui.detailPeer.textContent = peerKey ? formatPeerShort(peerKey) : "-";
   syncViewportHeight();
   updateConnectButton();
   updateEngineUI();
