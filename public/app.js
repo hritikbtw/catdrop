@@ -108,6 +108,7 @@ let bootSeq = 0;
 let fatalError = null;
 let closing = false;
 let connecting = false;
+let connectAbort = null;
 let webRTCEnabled = ui.webrtcToggle.checked;
 let nextFileId = 1;
 let pendingAutoConnect = null;
@@ -356,9 +357,26 @@ function updateEngineUI() {
 
 function updateConnectButton() {
   const hasValue = Boolean(ui.peerInput.value.trim());
-  ui.connectBtn.disabled = Boolean(connecting || session || !hasValue);
-  ui.connectBtn.textContent = connecting ? "Connecting…" : "Connect";
+  if (connecting) {
+    ui.connectBtn.disabled = false;
+    ui.connectBtn.textContent = "Cancel";
+    ui.connectBtn.classList.remove("btn-primary");
+  } else {
+    ui.connectBtn.disabled = Boolean(session || !hasValue);
+    ui.connectBtn.textContent = "Connect";
+    ui.connectBtn.classList.add("btn-primary");
+  }
   ui.peerInput.disabled = Boolean(connecting || session);
+}
+
+function cancelConnect() {
+  const ctrl = connectAbort;
+  connectAbort = null;
+  connecting = false;
+  updateConnectButton();
+  updateEngineUI();
+  renderTransport();
+  if (ctrl) ctrl.abort(new DOMException("Cancelled", "AbortError"));
 }
 
 /* ---------- File icons & previews ---------- */
@@ -1046,6 +1064,8 @@ async function connectToPeer(rawValue) {
     return;
   }
   ui.peerInput.value = address;
+  const controller = new AbortController();
+  connectAbort = controller;
   connecting = true;
   updateConnectButton();
   updateEngineUI();
@@ -1056,31 +1076,39 @@ async function connectToPeer(rawValue) {
     if (targetEngine !== engineMode || !runtime || !listener) {
       await boot(targetEngine);
     }
+    if (controller.signal.aborted) throw controller.signal.reason;
     if (!runtime) throw new Error("Transport engine failed to start.");
     await runtime.describeAddress(address);
 
-    const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("Connection timed out")), DIAL_TIMEOUT_MS);
     try {
       conn = await runtime.dial(address, DERP_MAP_URL, { port: 1, signal: controller.signal });
     } finally {
       clearTimeout(timer);
     }
+    if (controller.signal.aborted) throw controller.signal.reason;
 
     await conn.write(MAGIC);
     const reader = new StreamReader(conn);
     const reply = await reader.readExact(4);
+    if (controller.signal.aborted) throw controller.signal.reason;
     if (!isMagic(reply)) throw new Error("Peer did not accept the paired session.");
     connecting = false;
+    connectAbort = null;
     attachSession(conn, reader);
   } catch (err) {
     if (conn) await conn.close().catch(() => {});
-    showAlert(err?.message || String(err));
+    if (err?.name !== "AbortError") {
+      showAlert(err?.message || String(err));
+    }
   } finally {
-    connecting = false;
-    updateConnectButton();
-    updateEngineUI();
-    renderTransport();
+    if (connectAbort === controller) {
+      connectAbort = null;
+      connecting = false;
+      updateConnectButton();
+      updateEngineUI();
+      renderTransport();
+    }
   }
 }
 
@@ -1357,7 +1385,10 @@ ui.peerInput.addEventListener("input", updateConnectButton);
 ui.peerInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !ui.connectBtn.disabled) ui.connectBtn.click();
 });
-ui.connectBtn.addEventListener("click", () => { void connectToPeer(); });
+ui.connectBtn.addEventListener("click", () => {
+  if (connecting) cancelConnect();
+  else void connectToPeer();
+});
 ui.disconnectBtn.addEventListener("click", () => {
   if (session) void session.disconnect();
 });
@@ -1585,13 +1616,22 @@ async function openScanner() {
   }
 }
 
-ui.scanBtn.addEventListener("click", () => { void openScanner(); });
+ui.scanBtn.addEventListener("click", () => {
+  if (connecting) cancelConnect();
+  void openScanner();
+});
 ui.scanClose.addEventListener("click", () => ui.scanDialog.close());
 ui.scanCancel.addEventListener("click", () => ui.scanDialog.close());
 ui.scanDialog.addEventListener("click", (e) => { if (e.target === ui.scanDialog) ui.scanDialog.close(); });
 ui.scanDialog.addEventListener("close", () => stopScanner());
 
 /* ---------- Hash auto-pair ---------- */
+
+function consumeUrlHash() {
+  if (location.hash) {
+    history.replaceState(null, "", `${location.pathname}${location.search}`);
+  }
+}
 
 function applyHashAddress() {
   const raw = location.hash.slice(1);
@@ -1605,6 +1645,7 @@ function applyHashAddress() {
     ui.pairView.classList.remove("has-invite");
     return null;
   }
+  consumeUrlHash();
   ui.peerInput.value = address;
   ui.pairView.classList.add("has-invite");
   updateConnectButton();

@@ -39,14 +39,15 @@ export { isPairingCode, normalizePairingCode };
 const SID_LEN = 16;
 const DERP_CHUNK_SIZE = 16 * 1024;
 const DERP_WINDOW = 4;
-const DERP_RETRY_MS = 450;
-const DERP_MAX_RETRIES = 30;
+const DERP_RETRY_MS = 900;
+const DERP_RETRY_MAX_MS = 4000;
+const DERP_MAX_RETRIES = 16;
 const DC_CHUNK_SIZE = 64 * 1024;
 const DC_BUFFERED_HIGH = 512 * 1024;
 const DC_BUFFERED_LOW = 256 * 1024;
 const INITIAL_CREDIT = 1024 * 1024;
 const REFILL_THRESHOLD = 512 * 1024;
-const WEBRTC_WAIT_MS = 4500;
+const WEBRTC_WAIT_MS = 6500;
 const DERP_CONNECT_TIMEOUT_MS = 10_000;
 const ADDR_PREFIX = "cd1";
 
@@ -213,18 +214,32 @@ class DerpClient {
     this.serverPub = null;
   }
 
-  connect(timeoutMs = DERP_CONNECT_TIMEOUT_MS) {
+  connect(timeoutMs = DERP_CONNECT_TIMEOUT_MS, signal = null) {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason || new DOMException("Aborted", "AbortError"));
+        return;
+      }
       let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.close();
+        reject(signal.reason || new DOMException("Aborted", "AbortError"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        signal?.removeEventListener("abort", onAbort);
         this.close();
         reject(new Error(`DERP relay timed out (${this.url})`));
       }, timeoutMs);
 
       const fail = (err) => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         if (!settled) {
           settled = true;
           reject(err);
@@ -254,6 +269,7 @@ class DerpClient {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
             resolve(this);
           }, fail);
         } catch (err) {
@@ -481,9 +497,10 @@ class StreamConn {
       }
       const now = performance.now();
       for (const [seq, entry] of this.derpUnacked) {
-        if (now - entry.sentAt < DERP_RETRY_MS) continue;
+        const wait = Math.min(DERP_RETRY_MAX_MS, DERP_RETRY_MS * Math.pow(1.4, entry.retries));
+        if (now - entry.sentAt < wait) continue;
         if (entry.retries >= DERP_MAX_RETRIES) {
-          this.fail(new Error("DERP relay dropped packets repeatedly"));
+          this.fail(new Error("Connection lost (peer stopped responding over relay)."));
           return;
         }
         entry.retries += 1;
@@ -1225,7 +1242,7 @@ export async function createJsEngine({
     }
   }
 
-  async function getDialClient(regionId, derpMapURL) {
+  async function getDialClient(regionId, derpMapURL, signal = null) {
     const existing = dialClients.get(regionId);
     if (existing?.ready && !existing.closed) return existing;
     const map = await ensureDerpMap(derpMapURL);
@@ -1253,14 +1270,15 @@ export async function createJsEngine({
     client._ciphers = new Map();
     client._pairedCodes = new Map();
     client._pakeWaiters = new Map();
-    await client.connect();
+    await client.connect(DERP_CONNECT_TIMEOUT_MS, signal);
     dialClients.set(regionId, client);
     return client;
   }
 
-  async function pairWithCode(client, code, rxPub) {
+  async function pairWithCode(client, code, rxPub, signal) {
     const existing = client._pairedCodes.get(code);
     if (existing) return existing;
+    if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
 
     const targetKey = toHex(rxPub);
     const pakeSid = nacl.randomBytes(SID_LEN);
@@ -1269,22 +1287,27 @@ export async function createJsEngine({
     let cipher = null;
 
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const onAbort = () => fail(signal.reason || new DOMException("Aborted", "AbortError"));
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         client._pakeWaiters.delete(pakeSidHex);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
         reject(new Error("Pairing timed out — check the code and confirm the receiver tab is open."));
       }, PAKE_TIMEOUT_MS);
 
       const fail = (err) => {
-        clearTimeout(timer);
-        client._pakeWaiters.delete(pakeSidHex);
+        cleanup();
         reject(err);
       };
 
       const finishOk = () => {
-        clearTimeout(timer);
-        client._pakeWaiters.delete(pakeSidHex);
+        cleanup();
         resolve();
       };
+      signal?.addEventListener("abort", onAbort, { once: true });
 
       client._pakeWaiters.set(pakeSidHex, (bytes) => {
         const type = bytes[0];
@@ -1412,15 +1435,15 @@ export async function createJsEngine({
         const map = await ensureDerpMap(derpMapURL);
         const ids = sortedRegionIds(map);
         const { regionId, rxKeyPair } = derivePairingRendezvous(code, ids);
-        client = await getDialClient(regionId, derpMapURL);
+        client = await getDialClient(regionId, derpMapURL, signal);
         if (signal?.aborted) throw signal.reason || new Error("Aborted");
-        const paired = await pairWithCode(client, code, rxKeyPair.publicKey);
+        const paired = await pairWithCode(client, code, rxKeyPair.publicKey, signal);
         targetPub = paired.targetPub;
         targetKey = toHex(targetPub);
         cipher = paired.cipher;
       } else {
         const target = parseAddress(address);
-        client = await getDialClient(target.regionId, derpMapURL);
+        client = await getDialClient(target.regionId, derpMapURL, signal);
         if (signal?.aborted) throw signal.reason || new Error("Aborted");
         targetPub = target.pubKey;
         targetKey = target.pubKeyHex;
