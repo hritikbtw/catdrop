@@ -48,11 +48,15 @@ const MAX_THUMB_LEN = 16_384;
 const MAX_THUMB_SOURCE_BYTES = 25 * 1024 * 1024;
 
 const ui = {
+  shell: $("shell"),
   pairView: $("pair-view"),
   sessionView: $("session-view"),
   pathStatus: $("path-status"),
   pathLabel: $("path-label"),
   pathDetail: $("path-detail"),
+  settingsBtn: $("settings-btn"),
+  settingsDialog: $("settings-dialog"),
+  settingsClose: $("settings-close"),
   disconnectBtn: $("disconnect-btn"),
   alert: $("alert"),
   alertText: $("alert-text"),
@@ -84,6 +88,7 @@ const ui = {
   previewImg: $("preview-img"),
   previewClose: $("preview-close"),
   peerTag: $("peer-tag"),
+  chatScroll: $("chat-scroll"),
   chatLog: $("chat-log"),
   dropOverlay: $("drop-overlay"),
   chatComposer: $("chat-composer"),
@@ -357,6 +362,7 @@ function formatPeerShort(key) {
 function syncView() {
   const paired = Boolean(session);
   const showSession = paired || sessionEnded;
+  ui.shell.classList.toggle("in-session", showSession);
   ui.pairView.hidden = showSession;
   ui.sessionView.hidden = !showSession;
   ui.disconnectBtn.hidden = !paired;
@@ -373,6 +379,7 @@ function syncView() {
   if (paired && session.peerNodeKey) {
     ui.peerTag.textContent = formatPeerShort(session.peerNodeKey);
   }
+  ui.peerTag.hidden = !showSession || !ui.peerTag.textContent;
   updateConnectButton();
   updateEngineUI();
   updateTransferCounts();
@@ -1802,6 +1809,14 @@ ui.saveAllBtn.addEventListener("click", async () => {
   for (const item of waiting) {
     await acceptIncomingFile(item);
   }
+});
+
+ui.settingsBtn.addEventListener("click", () => {
+  if (!ui.settingsDialog.open) ui.settingsDialog.showModal();
+});
+ui.settingsClose.addEventListener("click", () => ui.settingsDialog.close());
+ui.settingsDialog.addEventListener("click", (e) => {
+  if (e.target === ui.settingsDialog) ui.settingsDialog.close();
 });
 
 ui.previewClose.addEventListener("click", () => ui.previewDialog.close());

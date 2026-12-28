@@ -10,26 +10,38 @@
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
-  <div class="shell">
+  <div class="shell" id="shell">
     <header class="topbar">
-      <a class="brand" href="./" aria-label="CatDrop home">
-        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
-          <path d="M7.5 13 6 5.5l6.5 4a15 15 0 0 1 7 0L26 5.5 24.5 13a9 9 0 1 1-17 0Z" fill="currentColor"/>
-          <circle cx="12.2" cy="16.8" r="1.4" fill="var(--bg)"/>
-          <circle cx="19.8" cy="16.8" r="1.4" fill="var(--bg)"/>
-        </svg>
-        <span>CatDrop</span>
-      </a>
-      <div class="topbar-right">
-        <div class="status" id="path-status" data-state="loading" role="status" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span class="status-label" id="path-label">Connecting…</span>
-          <span class="status-detail" id="path-detail">Starting relay</span>
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <a class="brand" href="./" aria-label="CatDrop home">
+            <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+              <path d="M7.5 13 6 5.5l6.5 4a15 15 0 0 1 7 0L26 5.5 24.5 13a9 9 0 1 1-17 0Z" fill="currentColor"/>
+              <circle cx="12.2" cy="16.8" r="1.4" fill="var(--bg)"/>
+              <circle cx="19.8" cy="16.8" r="1.4" fill="var(--bg)"/>
+            </svg>
+            <span>CatDrop</span>
+          </a>
+          <span class="peer-tag mono" id="peer-tag" hidden></span>
         </div>
-        <button type="button" class="btn btn-sm" id="disconnect-btn" hidden>
-          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m19 5 3-3M2 22l3-3M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4ZM7.5 13.5 10 11M10.5 16.5 13 14M12 6l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>Disconnect</span>
-        </button>
+        <div class="topbar-right">
+          <div class="status" id="path-status" data-state="loading" role="status" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="status-label" id="path-label">Connecting…</span>
+            <span class="status-detail" id="path-detail">Starting relay</span>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" id="save-all-btn" hidden>
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Save all</span>
+          </button>
+          <button type="button" class="text-btn subtle" id="clear-transfers" hidden>Clear</button>
+          <button type="button" class="btn btn-sm btn-icon-sq top-icon-btn" id="settings-btn" title="Settings" aria-label="Settings">
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+          </button>
+          <button type="button" class="btn btn-sm btn-icon-sq top-icon-btn" id="disconnect-btn" title="Disconnect" aria-label="Disconnect" hidden>
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m19 5 3-3M2 22l3-3M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4ZM7.5 13.5 10 11M10.5 16.5 13 14M12 6l6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
       </div>
     </header>
 
@@ -118,23 +130,11 @@
       </section>
     </main>
 
-    <!-- State 2: Paired two-way chat session -->
-    <main class="workspace session-view" id="session-view" hidden>
-      <div class="chat-head">
-        <div class="chat-head-left">
-          <span class="chat-title">Session</span>
-          <span class="peer-tag mono" id="peer-tag"></span>
-        </div>
-        <div class="chat-head-right">
-          <button type="button" class="btn btn-sm btn-primary" id="save-all-btn" hidden>
-            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span>Save all</span>
-          </button>
-          <button type="button" class="text-btn subtle" id="clear-transfers" hidden>Clear</button>
-        </div>
+    <!-- State 2: Fullscreen paired two-way chat session -->
+    <main class="session-view" id="session-view" hidden>
+      <div class="chat-log-scroll" id="chat-scroll">
+        <div class="chat-log" id="chat-log" role="log" aria-live="polite" aria-label="Chat messages and files"></div>
       </div>
-
-      <div class="chat-log" id="chat-log" role="log" aria-live="polite" aria-label="Chat messages and files"></div>
 
       <div class="drop-overlay" id="drop-overlay" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0-5 5m5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -143,65 +143,28 @@
       </div>
 
       <form class="chat-composer" id="chat-composer" autocomplete="off">
-        <input type="file" id="file-input" multiple hidden>
-        <button type="button" class="composer-icon-btn" id="attach-btn" title="Attach files" aria-label="Attach files">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-        <textarea id="msg-input" class="chat-input" rows="1" placeholder="Message…" aria-label="Message"></textarea>
-        <button type="submit" class="btn btn-primary composer-send" id="send-btn" disabled>Send</button>
+        <div class="composer-inner">
+          <input type="file" id="file-input" multiple hidden>
+          <button type="button" class="composer-icon-btn" id="attach-btn" title="Attach files" aria-label="Attach files">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <textarea id="msg-input" class="chat-input" rows="1" placeholder="Message…" aria-label="Message"></textarea>
+          <button type="submit" class="btn btn-primary composer-send" id="send-btn" disabled>Send</button>
+        </div>
       </form>
 
       <div class="disconnected-bar" id="disconnected-bar" hidden>
-        <span id="disconnected-text">Peer disconnected. History is still here to read or copy.</span>
-        <div class="disconnected-actions">
-          <button type="button" class="btn btn-sm" id="reconnect-btn" hidden>Reconnect</button>
-          <button type="button" class="btn btn-sm btn-primary" id="new-session-btn">New session</button>
+        <div class="disconnected-inner">
+          <span id="disconnected-text">Peer disconnected. History is still here to read or copy.</span>
+          <div class="disconnected-actions">
+            <button type="button" class="btn btn-sm" id="reconnect-btn" hidden>Reconnect</button>
+            <button type="button" class="btn btn-sm btn-primary" id="new-session-btn">New session</button>
+          </div>
         </div>
       </div>
     </main>
 
-    <details class="details">
-      <summary class="details-summary">
-        <span>Connection details</span>
-        <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </summary>
-      <div class="details-body">
-        <div class="toggle-row engine-row">
-          <span class="toggle-text">
-            <strong>Engine</strong>
-            <span class="toggle-desc" id="engine-desc">Pure JS · WebRTC + DERP relay (no WASM download)</span>
-          </span>
-          <div class="segmented" role="group" aria-label="Transport engine">
-            <button type="button" class="seg-btn" id="engine-js" data-engine="js" aria-pressed="true">Fast (JS)</button>
-            <button type="button" class="seg-btn" id="engine-wasm" data-engine="wasm" aria-pressed="false">Tailcat (WASM)</button>
-          </div>
-        </div>
-
-        <label class="toggle-row" for="webrtc-toggle">
-          <span class="toggle-text">
-            <strong>Direct P2P (WebRTC)</strong>
-            <span class="toggle-desc" id="webrtc-note">Uses STUN inside the encrypted tunnel, with DERP fallback.</span>
-          </span>
-          <span class="switch">
-            <input type="checkbox" id="webrtc-toggle" checked>
-            <span class="switch-track" aria-hidden="true"></span>
-          </span>
-        </label>
-
-        <dl class="meta-grid" id="details-grid">
-          <div><dt>Relay</dt><dd id="detail-region">-</dd></div>
-          <div><dt>Transport</dt><dd id="detail-transport">-</dd></div>
-          <div><dt>DERP map</dt><dd><code>derpmap.json</code></dd></div>
-          <div class="span-full"><dt>Node key</dt><dd><code id="detail-node">-</code></dd></div>
-        </dl>
-
-        <p class="fine-print">
-          Bootstraps via public <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a> DERP relays (<code>tailcat.dev</code>) and upgrades via <code>stun.l.google.com</code> (no TURN). Static site, no backend, no storage; reloading invalidates your code/address. Powered by WebRTC + <a href="https://github.com/tailfile/tailcat-wasm" target="_blank" rel="noreferrer">tailcat-wasm</a> · <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>.
-        </p>
-      </div>
-    </details>
-
-    <footer class="footer">
+    <footer class="footer" id="footer">
       <span id="engine-footnote">Pure JS · WebRTC DTLS + NaCl/CPace over public tailcat.dev DERP relays. Ephemeral, no backend.</span>
       <span class="footer-links">
         <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a>
@@ -209,6 +172,49 @@
       </span>
     </footer>
   </div>
+
+  <dialog id="settings-dialog" class="dialog settings-dialog" aria-labelledby="settings-title">
+    <div class="dialog-head">
+      <h3 id="settings-title">Settings</h3>
+      <button type="button" class="icon-close" id="settings-close" aria-label="Close settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div class="toggle-row engine-row">
+        <span class="toggle-text">
+          <strong>Engine</strong>
+          <span class="toggle-desc" id="engine-desc">Pure JS · WebRTC + DERP relay (no WASM download)</span>
+        </span>
+        <div class="segmented" role="group" aria-label="Transport engine">
+          <button type="button" class="seg-btn" id="engine-js" data-engine="js" aria-pressed="true">Fast (JS)</button>
+          <button type="button" class="seg-btn" id="engine-wasm" data-engine="wasm" aria-pressed="false">Tailcat (WASM)</button>
+        </div>
+      </div>
+
+      <label class="toggle-row" for="webrtc-toggle">
+        <span class="toggle-text">
+          <strong>Direct P2P (WebRTC)</strong>
+          <span class="toggle-desc" id="webrtc-note">Uses STUN inside the encrypted tunnel, with DERP fallback.</span>
+        </span>
+        <span class="switch">
+          <input type="checkbox" id="webrtc-toggle" checked>
+          <span class="switch-track" aria-hidden="true"></span>
+        </span>
+      </label>
+
+      <dl class="meta-grid" id="details-grid">
+        <div><dt>Relay</dt><dd id="detail-region">-</dd></div>
+        <div><dt>Transport</dt><dd id="detail-transport">-</dd></div>
+        <div><dt>DERP map</dt><dd><code>derpmap.json</code></dd></div>
+        <div class="span-full"><dt>Node key</dt><dd><code id="detail-node">-</code></dd></div>
+      </dl>
+
+      <p class="fine-print">
+        Bootstraps via public <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a> DERP relays (<code>tailcat.dev</code>) and upgrades via <code>stun.l.google.com</code> (no TURN). Static site, no backend, no storage; reloading invalidates your code/address. Powered by WebRTC + <a href="https://github.com/tailfile/tailcat-wasm" target="_blank" rel="noreferrer">tailcat-wasm</a> · <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>.
+      </p>
+    </div>
+  </dialog>
 
   <dialog id="scan-dialog" class="dialog" aria-labelledby="scan-title">
     <div class="dialog-head">
