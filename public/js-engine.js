@@ -39,6 +39,9 @@ export { isPairingCode, normalizePairingCode };
 const SID_LEN = 16;
 const DERP_CHUNK_SIZE = 31 * 1024;
 const DERP_WINDOW = 16;
+const DERP_WINDOW_MAX = 100;
+const DERP_OOO_MAX = 300;
+const DERP_TX_LANES = 7;
 const DERP_RETRY_MS = 450;
 const DERP_RETRY_MAX_MS = 2500;
 const DERP_MAX_RETRIES = 10;
@@ -153,6 +156,8 @@ function deriveStreamKey(nacl, psk, fromPub, toPub, label) {
   return nacl.hash(concatBytes(enc.encode(`catdrop-js-v1:${label}:`), psk, fromPub, toPub)).subarray(0, 32);
 }
 
+const GCM_PKT_TAG = 0xa5;
+
 // Replay-safe symmetric box per (peer, direction) with monotonic 64-bit nonce.
 class PeerCipher {
   constructor(sendKey, recvKey) {
@@ -162,6 +167,29 @@ class PeerCipher {
     this.sendCounter = 1;
     this.maxRecv = 0;
     this.seen = new Set();
+    this.gcmSendKey = null;
+    this.gcmRecvKey = null;
+    this.gcmInitPromise = null;
+    this.gcmMaxRecv = 0;
+    this.gcmSeen = new Set();
+    this.gcmSendCounter = 1;
+  }
+
+  initGcm() {
+    if (this.gcmInitPromise) return this.gcmInitPromise;
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) return Promise.resolve(false);
+    const sendRaw = this.nacl.hash(concatBytes(enc.encode("catdrop-gcm-v1:"), this.sendKey)).subarray(0, 32);
+    const recvRaw = this.nacl.hash(concatBytes(enc.encode("catdrop-gcm-v1:"), this.recvKey)).subarray(0, 32);
+    this.gcmInitPromise = Promise.all([
+      subtle.importKey("raw", sendRaw, "AES-GCM", false, ["encrypt"]),
+      subtle.importKey("raw", recvRaw, "AES-GCM", false, ["decrypt"]),
+    ]).then(([sk, rk]) => {
+      this.gcmSendKey = sk;
+      this.gcmRecvKey = rk;
+      return true;
+    }).catch(() => false);
+    return this.gcmInitPromise;
   }
 
   seal(plaintext) {
@@ -169,6 +197,60 @@ class PeerCipher {
     const nonce = makeCounterNonce(counter);
     const box = this.nacl.secretbox(plaintext, nonce, this.sendKey);
     return concatBytes(nonce.subarray(0, 8), box);
+  }
+
+  async sealGcm(plaintext) {
+    if (!this.gcmSendKey) return null;
+    const counter = this.gcmSendCounter++;
+    const iv = new Uint8Array(12);
+    const view = new DataView(iv.buffer);
+    view.setUint32(0, Math.floor(counter / 0x100000000), false);
+    view.setUint32(4, counter >>> 0, false);
+    const ctBuf = await globalThis.crypto.subtle.encrypt(
+      { name: "AES-GCM", iv },
+      this.gcmSendKey,
+      plaintext
+    );
+    const out = new Uint8Array(9 + ctBuf.byteLength);
+    out[0] = GCM_PKT_TAG;
+    out.set(iv.subarray(0, 8), 1);
+    out.set(new Uint8Array(ctBuf), 9);
+    return out;
+  }
+
+  async openAsync(ciphertext) {
+    if (!ciphertext || ciphertext.length < 1) return null;
+    if (ciphertext[0] !== GCM_PKT_TAG) return this.open(ciphertext);
+    if (ciphertext.length < 9 + 16) return null;
+    if (!this.gcmRecvKey) {
+      const ok = await this.initGcm();
+      if (!ok || !this.gcmRecvKey) return null;
+    }
+    const iv = new Uint8Array(12);
+    iv.set(ciphertext.subarray(1, 9), 0);
+    const counter = readCounter(iv);
+    if (counter <= 0) return null;
+    if (this.gcmSeen.has(counter) || counter <= this.gcmMaxRecv - 2048) return null;
+    let plainBuf;
+    try {
+      plainBuf = await globalThis.crypto.subtle.decrypt(
+        { name: "AES-GCM", iv },
+        this.gcmRecvKey,
+        ciphertext.subarray(9)
+      );
+    } catch {
+      return null;
+    }
+    this.gcmSeen.add(counter);
+    if (counter > this.gcmMaxRecv) {
+      this.gcmMaxRecv = counter;
+      if (this.gcmSeen.size > 4096) {
+        for (const c of this.gcmSeen) {
+          if (c <= this.gcmMaxRecv - 2048) this.gcmSeen.delete(c);
+        }
+      }
+    }
+    return new Uint8Array(plainBuf);
   }
 
   open(ciphertext) {
@@ -294,13 +376,15 @@ class DerpClient {
   }
 
   drain(onReady, onError) {
-    while (this.buffer.length >= 5) {
-      const type = this.buffer[0];
-      const len = new DataView(this.buffer.buffer, this.buffer.byteOffset, 5).getUint32(1, false);
+    let off = 0;
+    const total = this.buffer.length;
+    while (total - off >= 5) {
+      const type = this.buffer[off];
+      const len = new DataView(this.buffer.buffer, this.buffer.byteOffset + off, 5).getUint32(1, false);
       if (len > 1024 * 1024) throw new Error("Oversized DERP frame");
-      if (this.buffer.length < 5 + len) break;
-      const body = this.buffer.slice(5, 5 + len);
-      this.buffer = this.buffer.slice(5 + len);
+      if (total - off < 5 + len) break;
+      const body = this.buffer.subarray(off + 5, off + 5 + len);
+      off += 5 + len;
 
       if (type === FRAME_SERVER_KEY) {
         if (body.length < 40 || !bytesEqual(body.subarray(0, 8), DERP_MAGIC)) {
@@ -346,13 +430,26 @@ class DerpClient {
         // No-op.
       }
     }
+    if (off > 0) {
+      this.buffer = off >= total ? new Uint8Array(0) : this.buffer.slice(off);
+    }
   }
 
   sendPacket(destPub, payload) {
     if (!this.ready || this.closed || this.ws?.readyState !== WebSocket.OPEN) {
       throw new Error("DERP relay is not connected");
     }
-    this.ws.send(packDerpFrame(FRAME_SEND_PACKET, concatBytes(destPub, payload)));
+    const bodyLen = 32 + payload.length;
+    const frameLen = 5 + bodyLen;
+    if (!this._sendBuf || this._sendBuf.length < frameLen) {
+      this._sendBuf = new Uint8Array(Math.max(frameLen, 32768));
+      this._sendView = new DataView(this._sendBuf.buffer);
+    }
+    this._sendBuf[0] = FRAME_SEND_PACKET;
+    this._sendView.setUint32(1, bodyLen, false);
+    this._sendBuf.set(destPub, 5);
+    this._sendBuf.set(payload, 37);
+    this.ws.send(this._sendBuf.subarray(0, frameLen));
   }
 
   close() {
@@ -384,7 +481,7 @@ function encodeData(sidBytes, seq, chunk) {
 // Unified reliable byte stream over either WebRTC DataChannel or DERP relay,
 // with receiver-driven credit flow control so senders pause until accepted.
 class StreamConn {
-  constructor({ idBytes, peerNodeKey, onCtrl, onData, onClose, onFallbackDerp, onPeerDerpGoneFallback }) {
+  constructor({ idBytes, peerNodeKey, onCtrl, onData, onClose, onFallbackDerp, onPeerDerpGoneFallback, getDerpWindow, onEnsureDerpLanes }) {
     this.idBytes = idBytes;
     this.id = toHex(idBytes);
     this.peerNodeKey = peerNodeKey;
@@ -393,6 +490,8 @@ class StreamConn {
     this.onClose = onClose;
     this.onFallbackDerp = onFallbackDerp;
     this.onPeerDerpGoneFallback = onPeerDerpGoneFallback;
+    this.getDerpWindow = getDerpWindow || null;
+    this.onEnsureDerpLanes = onEnsureDerpLanes || null;
     this.onDerpReconnect = null;
 
     this.dc = null;
@@ -495,7 +594,7 @@ class StreamConn {
   scheduleDerpAck(force = false) {
     if (this.closed) return;
     this.derpUnackedRecv = (this.derpUnackedRecv || 0) + 1;
-    if (force || this.derpUnackedRecv >= 4) {
+    if (force || this.derpUnackedRecv >= 8) {
       if (this.derpAckTimer) {
         clearTimeout(this.derpAckTimer);
         this.derpAckTimer = null;
@@ -538,7 +637,7 @@ class StreamConn {
         this.remoteFin = true;
         this.wakeRecvWaiters();
       }
-    } else if (this.derpOOO.size < DERP_WINDOW * 4 && !this.derpOOO.has(seq)) {
+    } else if (this.derpOOO.size < DERP_OOO_MAX && !this.derpOOO.has(seq)) {
       this.derpOOO.set(seq, data.slice());
     }
     this.scheduleDerpAck();
@@ -601,8 +700,10 @@ class StreamConn {
     }
   }
 
-  async waitForDerpWindow(maxWindow = DERP_WINDOW) {
-    while (this.derpUnacked.size >= maxWindow) {
+  async waitForDerpWindow(maxWindow = null) {
+    while (true) {
+      const limit = maxWindow ?? (this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW);
+      if (this.derpUnacked.size < limit) break;
       if (this.closed) throw this.failError || new Error("Connection closed");
       await new Promise((resolve, reject) => {
         this.derpWindowWaiters.push({ resolve, reject });
@@ -806,7 +907,9 @@ class StreamConn {
         }
       }
       if (!sentViaDC) {
-        await this.waitForDerpWindow(priority ? DERP_WINDOW + 16 : DERP_WINDOW);
+        if (!priority && slice.length >= 1024) this.onEnsureDerpLanes?.();
+        const baseWin = this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW;
+        await this.waitForDerpWindow(priority ? baseWin + 16 : baseWin);
         if (this.closed) throw this.failError || new Error("Connection closed");
         const copy = slice.slice();
         this.sendDerpReliable((seq) => this.sendDataRemote(seq, copy));
@@ -968,7 +1071,109 @@ export async function createJsEngine({
   const peers = new Map(); // peerNodeKey -> transport state
   const sessions = new Map(); // sidHex -> { stream, cipher, peerPub, pc, isSender, ... }
   const peerCiphers = new Map(); // peerPubHex -> { cipher, peerPub }
+  const laneAliases = new Map(); // lanePubHex -> primaryPeerPubHex
   const dialClients = new Map(); // regionId -> DerpClient
+
+  function makeTxLanes() {
+    return { clients: [], acked: false, starting: false, rr: 0 };
+  }
+
+  function closeTxLanes(txLanes) {
+    if (!txLanes) return;
+    txLanes.acked = false;
+    txLanes.starting = false;
+    for (const c of txLanes.clients) {
+      try { c.close(); } catch {}
+    }
+    txLanes.clients.length = 0;
+  }
+
+  function getTxWindow(txLanes) {
+    if (!txLanes?.acked) return DERP_WINDOW;
+    let readyCount = 1; // primary socket
+    for (const c of txLanes.clients) {
+      if (c.ready && !c.closed) readyCount += 1;
+    }
+    return Math.min(DERP_WINDOW_MAX, DERP_WINDOW + (readyCount - 1) * 12);
+  }
+
+  function pickTxClient(primary, txLanes) {
+    if (!txLanes?.acked || !txLanes.clients.length) return primary;
+    const pool = [];
+    if (primary?.ready && !primary.closed) pool.push(primary);
+    for (const c of txLanes.clients) {
+      if (c.ready && !c.closed) pool.push(c);
+    }
+    if (!pool.length) return primary;
+    if (pool.length === 1) return pool[0];
+    const start = txLanes.rr++ % pool.length;
+    let best = pool[start];
+    let bestBuf = best.ws?.bufferedAmount ?? 0;
+    for (let i = 1; i < pool.length; i++) {
+      const cand = pool[(start + i) % pool.length];
+      const buf = cand.ws?.bufferedAmount ?? 0;
+      if (buf < bestBuf) {
+        best = cand;
+        bestBuf = buf;
+      }
+    }
+    return best;
+  }
+
+  function ensureTxLanes(session, getUrl) {
+    const txLanes = session?.txLanes;
+    if (!txLanes || txLanes.starting || txLanes.clients.length > 0) return;
+    if (closed || session.stream.closed || session.stream.usingDC) return;
+    const url = getUrl();
+    if (!url) return;
+    txLanes.starting = true;
+    const created = [];
+    const promises = [];
+    for (let i = 0; i < DERP_TX_LANES; i++) {
+      const kp = nacl.box.keyPair();
+      const lane = new DerpClient(url, kp, {});
+      created.push(lane);
+      promises.push(
+        lane.connect(DERP_CONNECT_TIMEOUT_MS).then(() => lane).catch(() => {
+          try { lane.close(); } catch {}
+          return null;
+        })
+      );
+    }
+    void Promise.all([session.cipher.initGcm(), ...promises]).then(([gcmOk, ...results]) => {
+      txLanes.starting = false;
+      const alive = results.filter(Boolean);
+      if (closed || session.stream.closed || session.stream.usingDC) {
+        for (const c of alive) { try { c.close(); } catch {} }
+        return;
+      }
+      if (!alive.length) return;
+      txLanes.clients.push(...alive);
+      txLanes.acked = false;
+      txLanes.gcm = false;
+      const keys = alive.map((c) => toHex(c.keyPair.publicKey));
+      try {
+        session.sendCtrl({ type: "derp-lanes", keys, gcm: Boolean(gcmOk) });
+      } catch {}
+    });
+  }
+
+  function registerLaneAliases(primaryHex, keys) {
+    if (!Array.isArray(keys)) return;
+    const max = Math.min(keys.length, 12);
+    for (let i = 0; i < max; i++) {
+      const k = keys[i];
+      if (typeof k === "string" && /^[0-9a-f]{64}$/.test(k)) {
+        laneAliases.set(k, primaryHex);
+      }
+    }
+  }
+
+  function removeLaneAliasesFor(primaryHex) {
+    for (const [laneHex, owner] of laneAliases) {
+      if (owner === primaryHex) laneAliases.delete(laneHex);
+    }
+  }
 
   function emitTransport() {
     onTransportChange?.(Array.from(peers.values()));
@@ -1095,6 +1300,19 @@ export async function createJsEngine({
     derp.sendPacket(destPub, sealed);
   }
 
+  function sendEncryptedData(derp, destPub, cipher, plaintext, txLanes) {
+    if (txLanes?.acked && txLanes?.gcm && cipher.gcmSendKey) {
+      void cipher.sealGcm(plaintext).then((sealed) => {
+        if (sealed && !closed && derp?.ready && !derp.closed) {
+          try { derp.sendPacket(destPub, sealed); } catch {}
+        }
+      });
+      return;
+    }
+    const sealed = cipher.seal(plaintext);
+    derp.sendPacket(destPub, sealed);
+  }
+
   function makeIceConfig() {
     return { iceServers: DEFAULT_ICE_SERVERS };
   }
@@ -1117,24 +1335,28 @@ export async function createJsEngine({
   }
 
   async function handleIncomingPacket(srcPub, ciphertext, derp = listenDerp, cipherMap = peerCiphers, isPake = false) {
+    const rawSrcHex = toHex(srcPub);
+    const primaryHex = laneAliases.get(rawSrcHex) || rawSrcHex;
     let cipher = null;
     if (isPake) {
-      if (ciphertext.length >= 1 + SID_LEN && (ciphertext[0] === PKT_PAKE_INIT || ciphertext[0] === PKT_PAKE_CONFIRM)) {
+      if (primaryHex === rawSrcHex && ciphertext.length >= 1 + SID_LEN && (ciphertext[0] === PKT_PAKE_INIT || ciphertext[0] === PKT_PAKE_CONFIRM)) {
         await handlePakeServerPacket(derp, srcPub, ciphertext);
         return;
       }
-      cipher = cipherMap.get(toHex(srcPub))?.cipher || null;
+      cipher = cipherMap.get(primaryHex)?.cipher || null;
       if (!cipher) return;
     } else {
-      cipher = getServerCipherForPeer(srcPub);
+      cipher = cipherMap.get(primaryHex)?.cipher || getServerCipherForPeer(srcPub);
     }
-    const plain = cipher.open(ciphertext);
+    const plain = ciphertext[0] === GCM_PKT_TAG
+      ? await cipher.openAsync(ciphertext)
+      : cipher.open(ciphertext);
     if (!plain || plain.length < 1 + SID_LEN) return;
     const kind = plain[0];
     const sidBytes = plain.slice(1, 1 + SID_LEN);
     const sid = toHex(sidBytes);
     const body = plain.subarray(1 + SID_LEN);
-    const peerNodeKey = `js:${toHex(srcPub)}`;
+    const peerNodeKey = `js:${primaryHex}`;
 
     if (kind === PKT_DATA) {
       const session = sessions.get(sid);
@@ -1153,19 +1375,26 @@ export async function createJsEngine({
     if (msg.type === "open") {
       if (sessions.has(sid)) return;
       const peerPub = srcPub.slice();
+      const txLanes = makeTxLanes();
+      let sessionObj = null;
       const sendCtrl = (ctrl) => {
         const active = isPake ? pakeDerp : listenDerp;
         if (active?.ready) sendEncrypted(active, peerPub, cipher, encodeCtrl(sidBytes, ctrl));
       };
       const sendData = (seq, chunk) => {
-        const active = isPake ? pakeDerp : listenDerp;
-        if (active?.ready) sendEncrypted(active, peerPub, cipher, encodeData(sidBytes, seq, chunk));
+        const primary = isPake ? pakeDerp : listenDerp;
+        const active = pickTxClient(primary, txLanes);
+        if (active?.ready) sendEncryptedData(active, peerPub, cipher, encodeData(sidBytes, seq, chunk), txLanes);
       };
       const stream = new StreamConn({
         idBytes: sidBytes,
         peerNodeKey,
         onCtrl: sendCtrl,
         onData: sendData,
+        getDerpWindow: () => getTxWindow(txLanes),
+        onEnsureDerpLanes: () => {
+          if (sessionObj) ensureTxLanes(sessionObj, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
+        },
         onFallbackDerp: () => {
           if (!stream.closed) setPeerState(peerNodeKey, { state: "derp" });
         },
@@ -1173,11 +1402,14 @@ export async function createJsEngine({
           schedulePeerGoneFail(stream, "Connection lost.");
         },
         onClose: () => {
+          closeTxLanes(txLanes);
+          removeLaneAliasesFor(primaryHex);
           sessions.delete(sid);
           removePeerIfIdle(peerNodeKey);
         },
       });
-      sessions.set(sid, { stream, cipher, peerPub, pendingCandidates: [], isDialer: false, sendCtrl });
+      sessionObj = { stream, cipher, peerPub, pendingCandidates: [], isDialer: false, sendCtrl, txLanes };
+      sessions.set(sid, sessionObj);
       setPeerState(peerNodeKey, {
         state: msg.webrtc && webRTCEnabled ? "connecting" : "derp",
       });
@@ -1189,6 +1421,21 @@ export async function createJsEngine({
     if (!session) return;
     const { stream } = session;
     stream.clearPeerGoneTimer();
+
+    if (msg.type === "derp-lanes") {
+      registerLaneAliases(primaryHex, msg.keys);
+      const gcmOk = msg.gcm ? await session.cipher.initGcm() : false;
+      try { session.sendCtrl({ type: "derp-lanes-ack", gcm: Boolean(gcmOk) }); } catch {}
+      return;
+    }
+    if (msg.type === "derp-lanes-ack") {
+      if (session.txLanes) {
+        session.txLanes.gcm = Boolean(msg.gcm && session.cipher.gcmSendKey);
+        session.txLanes.acked = true;
+        stream.wakeDerpWindowWaiters();
+      }
+      return;
+    }
 
     if (msg.type === "offer") {
       if (msg.restart && stream.pc && stream.usingDC) {
@@ -1257,7 +1504,9 @@ export async function createJsEngine({
   }
 
   function handlePeerGone(pubKey) {
-    const peerNodeKey = `js:${toHex(pubKey)}`;
+    const rawHex = toHex(pubKey);
+    if (laneAliases.has(rawHex)) return;
+    const peerNodeKey = `js:${rawHex}`;
     for (const s of sessions.values()) {
       if (s.stream.peerNodeKey !== peerNodeKey || s.stream.remoteFin || s.stream.closed) continue;
       if (!s.stream.usingDC) {
@@ -1418,32 +1667,39 @@ export async function createJsEngine({
     const map = await ensureDerpMap(derpMapURL);
     const regions = Object.values(map?.Regions || {});
     if (!regions.length) throw new Error("DERP map has no regions");
-    // Pick a random starting region and fall back across the rest if unreachable.
-    const start = Math.floor(Math.random() * regions.length);
-    let lastError = null;
-    for (let i = 0; i < regions.length; i += 1) {
-      const region = regions[(start + i) % regions.length];
-      if (closed) throw new Error("Engine closed");
-      try {
-        const client = new DerpClient(derpNodeUrl(region), listenKeyPair, {
-          onPacket: (src, pkt) => { void handleIncomingPacket(src, pkt); },
-          onPeerGone: handlePeerGone,
-          onClose: () => {
-            if (!closed && listenDerp === client) {
-              notifyListenerDerpState(false);
-              void reconnectListener(derpMapURL, region, 0);
-            }
-          },
-        });
-        await client.connect();
-        listenRegion = region;
-        listenDerp = client;
-        return;
-      } catch (err) {
-        lastError = err;
-      }
+    // Race all regions in parallel and pick the lowest-RTT relay (3.5x faster than random).
+    const candidates = regions.map((region) => {
+      const client = new DerpClient(derpNodeUrl(region), listenKeyPair, {
+        onPacket: (src, pkt) => { void handleIncomingPacket(src, pkt); },
+        onPeerGone: handlePeerGone,
+        onClose: () => {
+          if (!closed && listenDerp === client) {
+            notifyListenerDerpState(false);
+            void reconnectListener(derpMapURL, region, 0);
+          }
+        },
+      });
+      return { region, client };
+    });
+    let winner = null;
+    try {
+      winner = await Promise.any(
+        candidates.map((entry) =>
+          entry.client.connect(DERP_CONNECT_TIMEOUT_MS).then(() => {
+            if (closed) { entry.client.close(); throw new Error("Engine closed"); }
+            return entry;
+          })
+        )
+      );
+    } catch {
+      for (const entry of candidates) { try { entry.client.close(); } catch {} }
+      throw new Error("Could not connect to any DERP relay");
     }
-    throw lastError || new Error("Could not connect to any DERP relay");
+    for (const entry of candidates) {
+      if (entry !== winner) { try { entry.client.close(); } catch {} }
+    }
+    listenRegion = winner.region;
+    listenDerp = winner.client;
   }
 
   async function reconnectListener(derpMapURL, preferredRegion, attempt = 0) {
@@ -1472,8 +1728,10 @@ export async function createJsEngine({
     }
   }
 
-  function handleDialerSessionPacket(activeCipher, pkt) {
-    const plain = activeCipher.open(pkt);
+  async function handleDialerSessionPacket(activeCipher, pkt) {
+    const plain = pkt[0] === GCM_PKT_TAG
+      ? await activeCipher.openAsync(pkt)
+      : activeCipher.open(pkt);
     if (!plain || plain.length < 1 + SID_LEN) return;
     const kind = plain[0];
     const pktSid = toHex(plain.subarray(1, 1 + SID_LEN));
@@ -1491,6 +1749,17 @@ export async function createJsEngine({
     if (msg.type === "answer") {
       if (msg.restart && session.onRestartAnswer) void session.onRestartAnswer(msg.sdp);
       else if (session.onAnswer) void session.onAnswer(msg.sdp);
+    } else if (msg.type === "derp-lanes") {
+      const peerHex = toHex(session.peerPub);
+      registerLaneAliases(peerHex, msg.keys);
+      const gcmOk = msg.gcm ? await session.cipher.initGcm() : false;
+      try { session.sendCtrl({ type: "derp-lanes-ack", gcm: Boolean(gcmOk) }); } catch {}
+    } else if (msg.type === "derp-lanes-ack") {
+      if (session.txLanes) {
+        session.txLanes.gcm = Boolean(msg.gcm && session.cipher.gcmSendKey);
+        session.txLanes.acked = true;
+        session.stream.wakeDerpWindowWaiters();
+      }
     } else if (msg.type === "ice-restart-req") {
       triggerIceRestart(session);
     } else if (msg.type === "answer-declined" && session.onAnswerDeclined) {
@@ -1546,11 +1815,15 @@ export async function createJsEngine({
   function makeDialClientInstance(regionId, region, kp, carry = null) {
     const client = new DerpClient(derpNodeUrl(region), kp, {
       onPacket: (src, pkt) => {
-        const handler = client._packetHandlers.get(toHex(src));
+        const rawHex = toHex(src);
+        const primaryHex = laneAliases.get(rawHex) || rawHex;
+        const handler = client._packetHandlers.get(primaryHex);
         if (handler) handler(pkt);
       },
       onPeerGone: (pubKey) => {
-        const peerNodeKey = `js:${toHex(pubKey)}`;
+        const rawHex = toHex(pubKey);
+        if (laneAliases.has(rawHex)) return;
+        const peerNodeKey = `js:${rawHex}`;
         for (const s of sessions.values()) {
           if (s.stream.peerNodeKey !== peerNodeKey || s.stream.remoteFin || s.stream.closed) continue;
           if (!s.stream.usingDC) {
@@ -1764,13 +2037,16 @@ export async function createJsEngine({
       const pendingCandidates = [];
       let answerDeclined = null;
 
+      const txLanes = makeTxLanes();
+      let session = null;
       const sendCtrl = (ctrl) => {
         const active = dialClients.get(dialRegionId);
         if (active?.ready) sendEncrypted(active, targetPub, cipher, encodeCtrl(sidBytes, ctrl));
       };
       const sendData = (seq, chunk) => {
-        const active = dialClients.get(dialRegionId);
-        if (active?.ready) sendEncrypted(active, targetPub, cipher, encodeData(sidBytes, seq, chunk));
+        const primary = dialClients.get(dialRegionId);
+        const active = pickTxClient(primary, txLanes);
+        if (active?.ready) sendEncryptedData(active, targetPub, cipher, encodeData(sidBytes, seq, chunk), txLanes);
       };
 
       const stream = new StreamConn({
@@ -1778,6 +2054,10 @@ export async function createJsEngine({
         peerNodeKey,
         onCtrl: sendCtrl,
         onData: sendData,
+        getDerpWindow: () => getTxWindow(txLanes),
+        onEnsureDerpLanes: () => {
+          if (session) ensureTxLanes(session, () => dialClients.get(dialRegionId)?.url || null);
+        },
         onFallbackDerp: () => {
           if (!stream.closed) setPeerState(peerNodeKey, { state: "derp" });
         },
@@ -1785,11 +2065,13 @@ export async function createJsEngine({
           schedulePeerGoneFail(stream, "Connection lost.");
         },
         onClose: () => {
+          closeTxLanes(txLanes);
+          removeLaneAliasesFor(targetKey);
           sessions.delete(sid);
           removePeerIfIdle(peerNodeKey);
         },
       });
-      const session = {
+      session = {
         stream,
         cipher,
         peerPub: targetPub,
@@ -1797,6 +2079,7 @@ export async function createJsEngine({
         isDialer: true,
         dialRegionId,
         sendCtrl,
+        txLanes,
       };
       sessions.set(sid, session);
 

@@ -26,6 +26,7 @@ const CHUNK_SIZE_DERP = 30 * 1024;
 const MAX_FRAME_LEN = 1024 * 1024;
 const SMALL_FILE_PRIORITY_BYTES = 256 * 1024;
 const MAX_INCOMING_PENDING_WRITE = 8 * 1024 * 1024;
+const READ_SLAB_BYTES = 1024 * 1024;
 const MAX_TEXT_LEN = 64 * 1024;
 const DIAL_TIMEOUT_MS = 90_000;
 const MSG_RETRY_MS = 2500;
@@ -1162,11 +1163,11 @@ class PairedSession {
     });
   }
 
-  startPrefetch(item, chunkSize) {
+  startPrefetch(item) {
     if (!item || item.prefetch || item.sendDone || item.state !== "sending") return;
-    const off = item.sendOff;
+    const off = item.slab ? item.slabOff + item.slab.length : item.sendOff;
     if (off >= item.size) return;
-    const end = Math.min(off + chunkSize, item.size);
+    const end = Math.min(off + READ_SLAB_BYTES, item.size);
     item.prefetchOff = off;
     item.prefetch = item.file.slice(off, end).arrayBuffer();
   }
@@ -1176,6 +1177,8 @@ class PairedSession {
     for (let i = this.activeOutgoing.length - 1; i >= 0; i--) {
       const it = this.activeOutgoing[i];
       if (it.state !== "sending" || it.sendDone) {
+        it.slab = null;
+        it.prefetch = null;
         this.activeOutgoing.splice(i, 1);
       }
     }
@@ -1211,6 +1214,31 @@ class PairedSession {
     }
   }
 
+  async readSlabChunk(item, chunkSize) {
+    // Fast path: serve directly from the in-memory 1 MB slab (zero Blob IPC).
+    if (item.slab && item.sendOff >= item.slabOff && item.sendOff < item.slabOff + item.slab.length) {
+      const rel = item.sendOff - item.slabOff;
+      const take = Math.min(chunkSize, item.slab.length - rel);
+      return item.slab.subarray(rel, rel + take);
+    }
+    // Refill slab using prefetched 1 MB read when aligned.
+    let buf;
+    if (item.prefetch && item.prefetchOff === item.sendOff) {
+      const p = item.prefetch;
+      item.prefetch = null;
+      buf = await p;
+    } else {
+      const end = Math.min(item.sendOff + READ_SLAB_BYTES, item.size);
+      item.prefetch = null;
+      buf = await item.file.slice(item.sendOff, end).arrayBuffer();
+    }
+    item.slabOff = item.sendOff;
+    item.slab = new Uint8Array(buf);
+    this.startPrefetch(item);
+    const take = Math.min(chunkSize, item.slab.length);
+    return item.slab.subarray(0, take);
+  }
+
   async pump() {
     if (this.pumpRunning) return;
     this.pumpRunning = true;
@@ -1229,17 +1257,7 @@ class PairedSession {
             await this.conn.write(packFrame(F_DATA, item.fileId, new Uint8Array(0)));
             continue;
           }
-          // Fetch current chunk (using in-flight prefetch when aligned).
-          let buf;
-          if (item.prefetch && item.prefetchOff === item.sendOff) {
-            const p = item.prefetch;
-            item.prefetch = null;
-            buf = await p;
-          } else {
-            const end = Math.min(item.sendOff + chunkSize, item.size);
-            item.prefetch = null;
-            buf = await item.file.slice(item.sendOff, end).arrayBuffer();
-          }
+          const bytes = await this.readSlabChunk(item, chunkSize);
           if (this.closed || item.state !== "sending") continue;
 
           // If a control frame arrived while reading from disk, flush it first.
@@ -1248,13 +1266,11 @@ class PairedSession {
             if (this.closed || item.state !== "sending") continue;
           }
 
-          const bytes = new Uint8Array(buf);
           const nextOff = item.sendOff + bytes.length;
-          // Double-buffer: kick off next disk read while this chunk is on the wire.
           const savedOff = item.sendOff;
           item.sendOff = nextOff;
-          if (nextOff < item.size) {
-            this.startPrefetch(item, chunkSize);
+          if (item.slab && nextOff >= item.slabOff + item.slab.length) {
+            item.slab = null;
           }
 
           // Reuse contiguous scratch buffer to avoid per-chunk frame allocations.
@@ -1473,10 +1489,11 @@ class PairedSession {
       item.sendDone = false;
       item.prefetch = null;
       item.prefetchOff = -1;
+      item.slab = null;
+      item.slabOff = -1;
       updateTransferItem(item);
       this.activeOutgoing.push(item);
-      const chunkSize = currentTransportState() === "derp" ? CHUNK_SIZE_DERP : CHUNK_SIZE_FAST;
-      this.startPrefetch(item, chunkSize);
+      this.startPrefetch(item);
       this.schedulePump();
       return;
     }
