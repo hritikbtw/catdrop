@@ -62,8 +62,10 @@ const ICONS = {
 };
 
 const THUMB_DATA_URL_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/;
-const MAX_THUMB_LEN = 16_384;
+const MAX_THUMB_LEN = 48_000;
 const MAX_THUMB_SOURCE_BYTES = 25 * 1024 * 1024;
+const MAX_SEEN_INCOMING_IDS = 2000;
+const TID_RE = /^[0-9a-f]{8,32}$/i;
 
 const ui = {
   shell: $("shell"),
@@ -104,6 +106,7 @@ const ui = {
   previewTitle: $("preview-title"),
   previewSub: $("preview-sub"),
   previewImg: $("preview-img"),
+  previewAction: $("preview-action"),
   previewClose: $("preview-close"),
   chatScroll: $("chat-scroll"),
   chatLog: $("chat-log"),
@@ -138,6 +141,9 @@ let sessionEnded = false; // Keep chat visible after disconnect until dismissed
 let disconnectedLabel = "Peer disconnected.";
 let lastPeerAddress = "";
 let lastPeerNodeKey = "";
+let lastPeerConnKey = "";
+let pendingReconnect = null;
+let previewCurrentItem = null;
 let engineMode = "js";
 let bootSeq = 0;
 let fatalError = null;
@@ -145,7 +151,7 @@ let closing = false;
 let connecting = false;
 let connectAbort = null;
 let webRTCEnabled = ui.webrtcToggle.checked;
-let nextFileId = 1;
+let nextFileId = 1 + (crypto.getRandomValues(new Uint32Array(1))[0] & 0x3fffffff);
 let nextMsgId = 1;
 let dragDepth = 0;
 let pendingAutoConnect = null;
@@ -184,7 +190,7 @@ function fmtDuration(ms) {
 
 function cleanFilename(name) {
   let v = String(name ?? "file")
-    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/[\\/]+/g, "_")
     .trim()
     .replace(/^\.+/, "");
@@ -375,9 +381,10 @@ function renderTransport() {
     updateDisconnectButton("connecting", "Connecting…");
     ui.detailTransport.textContent = "Loading…";
   } else if (connecting) {
-    setPath("connecting", "Reconnecting…", "Handshaking");
-    updateDisconnectButton("connecting", "Reconnecting…");
-    ui.detailTransport.textContent = "Pairing…";
+    const label = sessionEnded ? "Reconnecting…" : "Connecting…";
+    setPath("connecting", label, "Handshaking");
+    updateDisconnectButton("connecting", label);
+    ui.detailTransport.textContent = sessionEnded ? "Reconnecting…" : "Pairing…";
   } else if (sessionEnded && !session) {
     setPath("idle", "Disconnected", "");
     updateDisconnectButton("idle", "Disconnected");
@@ -507,8 +514,10 @@ function fileExtension(name) {
 }
 
 function isImageType(type, name) {
-  if (typeof type === "string" && type.startsWith("image/") && !type.includes("svg")) return true;
+  const t = String(type || "").toLowerCase();
   const ext = fileExtension(name);
+  if (t.includes("svg") || ext === "svg" || ext === "svgz") return false;
+  if (t.startsWith("image/")) return true;
   return ["jpg", "jpeg", "png", "webp", "gif", "avif", "bmp"].includes(ext);
 }
 
@@ -534,19 +543,25 @@ async function generateThumbnail(file) {
   let bitmap = null;
   try {
     bitmap = await createImageBitmap(file);
-    const maxSide = 96;
-    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
-    const w = Math.max(1, Math.round(bitmap.width * scale));
-    const h = Math.max(1, Math.round(bitmap.height * scale));
     const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
-    ctx.drawImage(bitmap, 0, 0, w, h);
-    let dataUrl = canvas.toDataURL("image/webp", 0.65);
-    if (!dataUrl.startsWith("data:image/webp")) dataUrl = canvas.toDataURL("image/jpeg", 0.65);
-    return validateThumbDataUrl(dataUrl);
+    const attempts = [
+      { maxSide: 320, quality: 0.78 },
+      { maxSide: 240, quality: 0.70 },
+      { maxSide: 160, quality: 0.62 },
+    ];
+    for (const { maxSide, quality } of attempts) {
+      const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      let dataUrl = canvas.toDataURL("image/webp", quality);
+      if (!dataUrl.startsWith("data:image/webp")) dataUrl = canvas.toDataURL("image/jpeg", quality);
+      const valid = validateThumbDataUrl(dataUrl);
+      if (valid) return valid;
+    }
+    return null;
   } catch {
     return null;
   } finally {
@@ -567,6 +582,25 @@ function makeTransferId() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+const opfsLockReleases = new Map();
+
+function opfsHoldLock(name) {
+  if (!name || !navigator.locks?.request || opfsLockReleases.has(name)) return;
+  let release = null;
+  const held = new Promise((res) => { release = res; });
+  opfsLockReleases.set(name, release);
+  void navigator.locks.request(`catdrop-opfs-${name}`, { mode: "exclusive" }, () => held).catch(() => {});
+}
+
+function opfsReleaseLock(name) {
+  if (!name) return;
+  const release = opfsLockReleases.get(name);
+  if (release) {
+    opfsLockReleases.delete(name);
+    release();
+  }
+}
+
 async function opfsGetRoot() {
   if (!navigator.storage?.getDirectory) return null;
   try { return await navigator.storage.getDirectory(); } catch { return null; }
@@ -577,19 +611,24 @@ async function opfsCreatePart(tid) {
   if (!root) return null;
   const name = `catdrop-part-${tid}`;
   try {
+    opfsHoldLock(name);
     const handle = await root.getFileHandle(name, { create: true });
     const writable = await handle.createWritable();
     return { name, handle, writable };
   } catch {
+    opfsReleaseLock(name);
     return null;
   }
 }
 
 async function opfsRemovePart(name) {
   if (!name) return;
-  const root = await opfsGetRoot();
-  if (!root) return;
-  try { await root.removeEntry(name); } catch {}
+  try {
+    const root = await opfsGetRoot();
+    if (root) await root.removeEntry(name);
+  } catch {} finally {
+    opfsReleaseLock(name);
+  }
 }
 
 async function opfsSweepOrphans() {
@@ -597,7 +636,13 @@ async function opfsSweepOrphans() {
   if (!root || typeof root.entries !== "function") return;
   try {
     for await (const [name] of root.entries()) {
-      if (name.startsWith("catdrop-part-")) {
+      if (!name.startsWith("catdrop-part-")) continue;
+      if (navigator.locks?.request) {
+        await navigator.locks.request(`catdrop-opfs-${name}`, { ifAvailable: true }, async (lock) => {
+          if (!lock) return;
+          try { await root.removeEntry(name); } catch {}
+        }).catch(() => {});
+      } else {
         try { await root.removeEntry(name); } catch {}
       }
     }
@@ -646,18 +691,61 @@ function truncateMemoryChunks(item, offset) {
   item.writtenBytes = acc;
 }
 
+function syncPreviewAction(item) {
+  if (!ui.previewAction) return;
+  if (!item) {
+    ui.previewAction.hidden = true;
+    return;
+  }
+  const canSave = item.dir === "in" && item.state === "waiting" && Boolean(session && !session.closed);
+  const canDownload = Boolean(item.previewUrl);
+  if (canSave) {
+    ui.previewAction.hidden = false;
+    ui.previewAction.textContent = "Save";
+    ui.previewAction.classList.add("btn-primary");
+  } else if (canDownload) {
+    ui.previewAction.hidden = false;
+    ui.previewAction.textContent = "Download";
+    ui.previewAction.classList.remove("btn-primary");
+  } else {
+    ui.previewAction.hidden = true;
+  }
+}
+
 function openPreview(item) {
   const src = item.previewUrl || item.thumb;
   if (!src) return;
+  previewCurrentItem = item;
   ui.previewTitle.textContent = item.name;
-  ui.previewSub.textContent = fmtBytes(item.size);
+  ui.previewTitle.title = item.name;
+  const isThumbOnly = !item.previewUrl && Boolean(item.thumb) && item.dir === "in";
+  ui.previewSub.textContent = isThumbOnly
+    ? `${fmtBytes(item.size)} · Preview thumbnail · Save to view full quality`
+    : fmtBytes(item.size);
   ui.previewImg.src = src;
   ui.previewImg.alt = item.name;
+  syncPreviewAction(item);
   if (!ui.previewDialog.open) ui.previewDialog.showModal();
 }
 
+function demoteBrokenPhoto(item) {
+  item.previewFailed = true;
+  const refs = item.refs;
+  if (!refs) return;
+  if (refs.card) refs.card.classList.remove("is-photo");
+  if (refs.photo) {
+    refs.photo.remove();
+    refs.photo = null;
+  }
+  if (refs.thumb) {
+    const next = renderThumbElement(item);
+    refs.thumb.replaceWith(next);
+    refs.thumb = next;
+  }
+}
+
 function renderThumbElement(item) {
-  const src = item.previewUrl || item.thumb;
+  const src = item.previewFailed ? null : (item.previewUrl || item.thumb);
   const isClickable = Boolean(src);
   const el = document.createElement(isClickable ? "button" : "div");
   el.className = "file-thumb";
@@ -670,6 +758,7 @@ function renderThumbElement(item) {
     img.src = src;
     img.alt = "";
     img.decoding = "async";
+    img.addEventListener("error", () => { demoteBrokenPhoto(item); });
     el.append(img);
   } else {
     el.innerHTML = pickFileIcon(item.type || item.file?.type, item.name);
@@ -685,7 +774,7 @@ function renderThumbElement(item) {
 }
 
 function renderPhotoWrap(item) {
-  const src = item.previewUrl || item.thumb;
+  const src = item.previewFailed ? null : (item.previewUrl || item.thumb);
   if (!src) return null;
   const btn = document.createElement("button");
   btn.type = "button";
@@ -697,11 +786,13 @@ function renderPhotoWrap(item) {
   img.src = src;
   img.alt = item.name;
   img.decoding = "async";
+  img.addEventListener("error", () => { demoteBrokenPhoto(item); });
   btn.append(img);
   return btn;
 }
 
 function refreshThumb(item) {
+  item.previewFailed = false;
   const refs = item.refs;
   if (!refs) return;
   if (refs.thumb) {
@@ -719,6 +810,14 @@ function refreshThumb(item) {
       refs.card.prepend(nextPhoto);
     }
     refs.photo = nextPhoto;
+  }
+  if (previewCurrentItem === item && ui.previewDialog.open && src) {
+    ui.previewImg.src = src;
+    const isThumbOnly = !item.previewUrl && Boolean(item.thumb) && item.dir === "in";
+    ui.previewSub.textContent = isThumbOnly
+      ? `${fmtBytes(item.size)} · Preview thumbnail · Save to view full quality`
+      : fmtBytes(item.size);
+    syncPreviewAction(item);
   }
 }
 
@@ -752,6 +851,11 @@ function appendLinkifiedText(parent, text) {
   while ((match = re.exec(text)) !== null) {
     let url = match[1];
     while (url.length > 0 && /[.,);:!?]$/.test(url)) {
+      if (url.endsWith(")")) {
+        const opens = (url.match(/\(/g) || []).length;
+        const closes = (url.match(/\)/g) || []).length;
+        if (closes <= opens) break;
+      }
       url = url.slice(0, -1);
     }
     if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
@@ -779,7 +883,7 @@ function fmtEta(bytesLeft, rate) {
 
 function transferStatusText(item) {
   const rawPct = item.size > 0 ? Math.floor((item.transferred / item.size) * 100) : 100;
-  const pct = item.state === "done" ? 100 : Math.min(item.transferred >= item.size ? 99 : 99, Math.max(0, rawPct));
+  const pct = item.state === "done" ? 100 : Math.min(99, Math.max(0, rawPct));
   const rem = Math.max(0, item.size - item.transferred);
   const eta = fmtEta(rem, item.rate);
   if (item.dir === "out") {
@@ -809,11 +913,13 @@ function transferStatusText(item) {
 }
 
 function isNearBottom() {
-  return ui.chatLog.scrollHeight - ui.chatLog.scrollTop - ui.chatLog.clientHeight < 96;
+  const el = ui.chatScroll || ui.chatLog;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 96;
 }
 
 function scrollChatToBottom() {
-  ui.chatLog.scrollTop = ui.chatLog.scrollHeight;
+  const el = ui.chatScroll || ui.chatLog;
+  el.scrollTop = el.scrollHeight;
 }
 
 function ensureChatEmptyState() {
@@ -862,7 +968,7 @@ function appendTimelineRow(item, rowEl, shouldStick) {
   } else if (prev && prev.dir === item.dir) {
     rowEl.classList.add("grouped");
     prev.refs?.root?.classList.add("has-next-same");
-    if (prev.kind === "file" && prev.refs?.time) prev.refs.time.hidden = true;
+    if (prev.kind === "file" && prev.refs?.time && prev.state !== "error") prev.refs.time.hidden = true;
   }
 
   timeline.push(item);
@@ -924,6 +1030,14 @@ function addTextMessage(item) {
   meta.append(time, statusIcon);
 
   bubble.append(body, meta);
+  bubble.addEventListener("click", (e) => {
+    if (e.target.closest("a")) return;
+    if (window.getSelection?.()?.toString()) return;
+    for (const el of ui.chatLog.querySelectorAll(".msg-wrap.show-actions")) {
+      if (el !== wrap) el.classList.remove("show-actions");
+    }
+    wrap.classList.toggle("show-actions");
+  });
 
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
@@ -931,7 +1045,10 @@ function addTextMessage(item) {
   copyBtn.title = "Copy message";
   copyBtn.setAttribute("aria-label", "Copy message");
   copyBtn.innerHTML = ICONS.copy;
-  copyBtn.addEventListener("click", () => copyMessageText(item.text, copyBtn));
+  copyBtn.addEventListener("click", () => {
+    copyMessageText(item.text, copyBtn);
+    setTimeout(() => wrap.classList.remove("show-actions"), 1450);
+  });
 
   wrap.append(bubble, copyBtn);
 
@@ -1009,6 +1126,7 @@ function addTransferRow(item) {
   const name = document.createElement("div");
   name.className = "file-name";
   name.textContent = item.name;
+  name.title = item.name;
 
   const meta = document.createElement("div");
   meta.className = "file-meta";
@@ -1108,10 +1226,14 @@ function updateTransferItem(item) {
   if (!refs) return;
   refs.root.dataset.state = item.state;
   if (refs.card) refs.card.dataset.state = item.state;
-  refs.status.textContent = transferStatusText(item);
   const connected = Boolean(session && !session.closed);
-  if (refs.saveBtn) refs.saveBtn.hidden = item.state !== "waiting";
-  if (refs.discardBtn) refs.discardBtn.hidden = item.state !== "waiting";
+  let statusText = transferStatusText(item);
+  if (!connected && item.state === "waiting") {
+    statusText = item.dir === "out" ? "Waiting for reconnect" : "Reconnect to save";
+  }
+  refs.status.textContent = statusText;
+  if (refs.saveBtn) refs.saveBtn.hidden = !connected || item.state !== "waiting";
+  if (refs.discardBtn) refs.discardBtn.hidden = !connected || item.state !== "waiting";
   if (refs.pauseBtn) refs.pauseBtn.hidden = !connected || (item.state !== "sending" && item.state !== "receiving");
   if (refs.resumeBtn) refs.resumeBtn.hidden = !connected || item.state !== "paused";
   if (refs.cancelBtn) {
@@ -1123,9 +1245,23 @@ function updateTransferItem(item) {
     const label = refs.dirPill.querySelector("span");
     if (label) {
       if (item.dir === "in") {
-        label.textContent = item.state === "done" ? "Received" : item.state === "paused" ? "Paused" : "Incoming";
+        const map = {
+          done: "Received",
+          paused: "Paused",
+          error: item.error === "Cancelled" ? "Cancelled" : "Failed",
+          rejected: "Declined",
+          finishing: "Saving",
+        };
+        label.textContent = map[item.state] || "Incoming";
       } else {
-        label.textContent = item.state === "done" ? "Sent" : item.state === "paused" ? "Paused" : "Sending";
+        const map = {
+          done: "Sent",
+          paused: "Paused",
+          error: item.error === "Cancelled" ? "Cancelled" : "Failed",
+          rejected: "Declined",
+          waiting: connected ? "Pending" : "Paused",
+        };
+        label.textContent = map[item.state] || "Sending";
       }
     }
   }
@@ -1134,6 +1270,7 @@ function updateTransferItem(item) {
   else if (item.size > 0) pct = Math.min(100, (item.transferred / item.size) * 100);
   else if (item.state === "sending" || item.state === "receiving") pct = 100;
   refs.bar.style.width = `${pct}%`;
+  if (previewCurrentItem === item && ui.previewDialog.open) syncPreviewAction(item);
   updateTransferCounts();
 }
 
@@ -1166,6 +1303,7 @@ function syncTimelineGrouping() {
 }
 
 function resetTimeline() {
+  discardPendingReconnect();
   for (const t of timeline) {
     if (t.kind === "file") {
       cleanupItemStorage(t);
@@ -1183,6 +1321,9 @@ function clearFinishedTransfers() {
     const t = timeline[i];
     const removable = t.kind === "text" || t.state === "done" || t.state === "error" || t.state === "rejected";
     if (removable) {
+      if (t.kind === "text" && session?.unackedTexts) {
+        session.unackedTexts.delete(t.msgId);
+      }
       if (t.kind === "file") {
         cleanupItemStorage(t);
         revokeItemUrls(t);
@@ -1202,6 +1343,7 @@ class PairedSession {
     this.conn = conn;
     this.reader = reader;
     this.peerNodeKey = conn.peerNodeKey;
+    this.canonicalPeerKey = "";
     this.closed = false;
     this.outgoing = new Map(); // fileId -> item
     this.incoming = new Map(); // fileId -> item
@@ -1359,7 +1501,7 @@ class PairedSession {
             await item.flushPromise.catch(() => {});
             if (this.closed) return;
           }
-          if (item.writtenBytes >= item.size && item.size >= 0 && (item.writable || item.opfsHandle || item.chunks?.length)) {
+          if (item.writtenBytes >= item.size && (item.size === 0 || item.writable || item.opfsHandle || item.chunks?.length)) {
             item.transferred = item.writtenBytes;
             item.state = "finishing";
             void this.finishIncomingFile(item);
@@ -1420,6 +1562,7 @@ class PairedSession {
     if (!item || item.kind !== "file") return;
     if (item.dir === "out") {
       if (item.state !== "sending") return;
+      item.gen = (item.gen || 0) + 1;
       item.state = "paused";
       item.manualPause = true;
       item.autoResume = false;
@@ -1435,6 +1578,7 @@ class PairedSession {
       return;
     }
     if (item.state !== "receiving") return;
+    item.gen = (item.gen || 0) + 1;
     item.state = "paused";
     item.manualPause = true;
     item.autoResume = false;
@@ -1473,9 +1617,9 @@ class PairedSession {
     // Receiver side: ensure previous writes are flushed and seek to exact offset.
     if (item.flushPromise) {
       await item.flushPromise.catch(() => {});
-      if (this.closed) return;
+      if (this.closed || item.state !== "paused") return;
     }
-    if (item.writtenBytes >= item.size && item.size >= 0 && (item.writable || item.opfsHandle || item.chunks?.length)) {
+    if (item.writtenBytes >= item.size && (item.size === 0 || item.writable || item.opfsHandle || item.chunks?.length)) {
       item.transferred = item.writtenBytes;
       item.state = "finishing";
       void this.finishIncomingFile(item);
@@ -1498,6 +1642,16 @@ class PairedSession {
       await this.failIncomingFile(item, err?.message || String(err));
       return;
     }
+    if (this.closed || item.state !== "paused") return;
+    // Rotate fileId on resume so any stale in-flight F_DATA from before pause is dropped cleanly.
+    const oldFileId = item.fileId;
+    this.incoming.delete(oldFileId);
+    let freshFileId = nextFileId++;
+    while (freshFileId === oldFileId || this.incoming.has(freshFileId)) {
+      freshFileId = nextFileId++;
+    }
+    item.fileId = freshFileId;
+    item.gen = (item.gen || 0) + 1;
     item.writeAborted = false;
     item.writeError = null;
     item.writeBatch = [];
@@ -1524,6 +1678,7 @@ class PairedSession {
 
   async cancelTransfer(item) {
     if (!item || item.kind !== "file") return;
+    item.gen = (item.gen || 0) + 1;
     if (item.dir === "out") {
       item.sendDone = true;
       item.slab = null;
@@ -1539,16 +1694,18 @@ class PairedSession {
       }
       return;
     }
+    const cancelFileId = item.fileId;
     item.writeAborted = true;
     item.state = "error";
     item.error = "Cancelled";
+    this.incoming.delete(cancelFileId);
+    updateTransferItem(item);
+    // Notify sender immediately before waiting for disk writes to unwind.
+    if (!this.closed) {
+      void this.sendFrame(F_CANCEL, cancelFileId, encoder.encode(JSON.stringify({ tid: item.tid, error: "Cancelled by peer" }))).catch(() => {});
+    }
     if (item.writeChain) await item.writeChain.catch(() => {});
     cleanupItemStorage(item);
-    this.incoming.delete(item.fileId);
-    updateTransferItem(item);
-    if (!this.closed) {
-      void this.sendFrame(F_CANCEL, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, error: "Cancelled by peer" }))).catch(() => {});
-    }
   }
 
   schedulePump() {
@@ -1649,6 +1806,7 @@ class PairedSession {
         }
         const item = this.pickNextOutgoing();
         if (!item) break;
+        const gen = item.gen || 0;
         const chunkSize = currentTransportState() === "derp" ? CHUNK_SIZE_DERP : CHUNK_SIZE_FAST;
         try {
           if (item.size === 0) {
@@ -1657,14 +1815,15 @@ class PairedSession {
             continue;
           }
           const bytes = await this.readSlabChunk(item, chunkSize);
-          if (this.closed || item.state !== "sending") continue;
+          if (this.closed || item.state !== "sending" || (item.gen || 0) !== gen) continue;
 
           // If a control frame arrived while reading from disk, flush it first.
           if (this.priorityQueue.length) {
             await this.drainPriority();
-            if (this.closed || item.state !== "sending") continue;
+            if (this.closed || item.state !== "sending" || (item.gen || 0) !== gen) continue;
           }
 
+          const sendFileId = item.fileId;
           const nextOff = item.sendOff + bytes.length;
           const savedOff = item.sendOff;
           item.sendOff = nextOff;
@@ -1679,7 +1838,7 @@ class PairedSession {
             this._sendView = new DataView(this._sendBuf.buffer);
           }
           this._sendBuf[0] = F_DATA;
-          this._sendView.setUint32(1, item.fileId >>> 0, false);
+          this._sendView.setUint32(1, sendFileId >>> 0, false);
           this._sendView.setUint32(5, bytes.length, false);
           this._sendBuf.set(bytes, 9);
           const frame = this._sendBuf.subarray(0, frameLen);
@@ -1687,10 +1846,11 @@ class PairedSession {
           try {
             await this.conn.write(frame);
           } catch (writeErr) {
-            item.sendOff = savedOff;
+            if ((item.gen || 0) === gen) item.sendOff = savedOff;
             throw writeErr;
           }
 
+          if ((item.gen || 0) !== gen || item.state !== "sending") continue;
           item.transferred = nextOff;
           item.rate = item.meter.sample(nextOff);
           const now = performance.now();
@@ -1702,6 +1862,7 @@ class PairedSession {
             item.sendDone = true;
           }
         } catch (err) {
+          if ((item.gen || 0) !== gen || item.state !== "sending") continue;
           item.sendDone = true;
           item.prefetch = null;
           item.state = "error";
@@ -1710,7 +1871,7 @@ class PairedSession {
           this.outgoing.delete(item.fileId);
           if (!this.closed) {
             this.priorityQueue.push({
-              packet: packFrame(F_CANCEL, item.fileId, encoder.encode(JSON.stringify({ error: item.error }))),
+              packet: packFrame(F_CANCEL, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, error: item.error }))),
               resolve: () => {},
               reject: () => {},
             });
@@ -1791,11 +1952,20 @@ class PairedSession {
     if (type === F_HELLO) {
       let info;
       try { info = JSON.parse(decoder.decode(payload)); } catch { return; }
-      if (info && typeof info.addr === "string" && detectAddressEngine(info.addr)) {
+      const incomingNodeKey = typeof info?.nodeKey === "string" && info.nodeKey && info.nodeKey.length < 128 ? info.nodeKey : "";
+      if (pendingReconnect && pendingReconnect.session === this) {
+        if (incomingNodeKey && incomingNodeKey === pendingReconnect.peerNodeKey) {
+          restorePendingReconnect(this);
+        } else {
+          discardPendingReconnect();
+        }
+      }
+      if (info && typeof info.addr === "string" && info.addr.length < 512 && !/\s/.test(info.addr) && (isJsAddress(info.addr) || info.addr.startsWith("tc"))) {
         lastPeerAddress = info.addr;
       }
-      if (info && typeof info.nodeKey === "string" && info.nodeKey) {
-        lastPeerNodeKey = info.nodeKey;
+      if (incomingNodeKey) {
+        this.canonicalPeerKey = incomingNodeKey;
+        lastPeerNodeKey = incomingNodeKey;
       }
       syncView();
       return;
@@ -1822,9 +1992,14 @@ class PairedSession {
       const text = msg.text.replace(/\r\n?/g, "\n").trim();
       if (!text || text.length > MAX_TEXT_LEN) return;
       const msgId = msg.id ?? fileId;
-      const dedupKey = `${this.peerNodeKey || ""}:${msgId}`;
+      const dedupKey = `${this.canonicalPeerKey || lastPeerNodeKey || this.peerNodeKey || ""}:${msgId}`;
       if (!seenIncomingIds.has(dedupKey)) {
         seenIncomingIds.add(dedupKey);
+        while (seenIncomingIds.size > MAX_SEEN_INCOMING_IDS) {
+          const oldest = seenIncomingIds.values().next().value;
+          if (oldest === undefined) break;
+          seenIncomingIds.delete(oldest);
+        }
         const ts = typeof msg.ts === "number" && Number.isFinite(msg.ts) ? msg.ts : Date.now();
         addTextMessage({
           kind: "text",
@@ -1846,10 +2021,12 @@ class PairedSession {
       let meta;
       try { meta = JSON.parse(decoder.decode(payload)); } catch { return; }
       if (!meta || typeof meta.name !== "string" || !Number.isSafeInteger(meta.size) || meta.size < 0) return;
-      const tid = typeof meta.tid === "string" && meta.tid ? meta.tid : makeTransferId();
+      const tid = typeof meta.tid === "string" && TID_RE.test(meta.tid) ? meta.tid.toLowerCase() : makeTransferId();
       const existing = this.findIncomingByTid(tid);
       if (existing) {
         if (existing.state === "waiting" || existing.state === "paused") {
+          const clash = this.incoming.get(fileId);
+          if (clash && clash !== existing) return;
           if (existing.fileId !== fileId) this.incoming.delete(existing.fileId);
           existing.fileId = fileId;
           this.incoming.set(fileId, existing);
@@ -1857,17 +2034,21 @@ class PairedSession {
         }
         return;
       }
+      const clash = this.incoming.get(fileId);
+      if (clash) return;
       const ts = typeof meta.ts === "number" && Number.isFinite(meta.ts) ? meta.ts : Date.now();
       const item = {
         kind: "file",
         dir: "in",
         fileId,
         tid,
+        gen: 0,
         name: cleanFilename(meta.name),
         size: meta.size,
         type: typeof meta.type === "string" ? meta.type : "application/octet-stream",
         thumb: validateThumbDataUrl(meta.thumb),
         previewUrl: null,
+        previewFailed: false,
         ts,
         state: "waiting",
         transferred: 0,
@@ -1913,6 +2094,7 @@ class PairedSession {
       const offset = Number.isSafeInteger(info?.offset) && info.offset >= 0 && info.offset <= item.size ? info.offset : 0;
       if (item.fileId !== fileId) this.outgoing.delete(item.fileId);
       item.fileId = fileId;
+      item.gen = (item.gen || 0) + 1;
       this.outgoing.set(fileId, item);
       item.state = "sending";
       item.manualPause = false;
@@ -1944,7 +2126,10 @@ class PairedSession {
       if (offset === -1) {
         // Sender is ready to resume — reply with receiver's exact flushed offset.
         const inc = this.findIncomingByTid(tid, fileId);
-        if (!inc) return;
+        if (!inc || inc.state === "error" || inc.state === "rejected" || inc.state === "done") {
+          void this.sendFrame(F_CANCEL, fileId, encoder.encode(JSON.stringify({ tid, error: "Transfer no longer available" }))).catch(() => {});
+          return;
+        }
         if (inc.state === "paused") {
           inc.autoResume = true;
           inc.manualPause = false;
@@ -1956,8 +2141,10 @@ class PairedSession {
       }
       const item = this.findOutgoingByTid(tid, fileId);
       if (!item || !item.file || !Number.isSafeInteger(offset) || offset < 0 || offset > item.size) return;
+      if (item.state !== "paused" && item.state !== "waiting" && item.state !== "sending") return;
       if (item.fileId !== fileId) this.outgoing.delete(item.fileId);
       item.fileId = fileId;
+      item.gen = (item.gen || 0) + 1;
       this.outgoing.set(fileId, item);
       item.state = "sending";
       item.manualPause = false;
@@ -2009,11 +2196,21 @@ class PairedSession {
     }
 
     if (type === F_REJECT) {
-      const item = this.outgoing.get(fileId);
-      if (!item) return;
+      let info = null;
+      if (payload.length) {
+        try { info = JSON.parse(decoder.decode(payload)); } catch {}
+      }
+      const item = this.findOutgoingByTid(info?.tid, fileId);
+      if (!item || item.state === "done" || item.state === "error") return;
+      item.gen = (item.gen || 0) + 1;
+      item.sendDone = true;
+      item.slab = null;
+      item.prefetch = null;
+      const idx = this.activeOutgoing.indexOf(item);
+      if (idx >= 0) this.activeOutgoing.splice(idx, 1);
       item.state = "rejected";
       updateTransferItem(item);
-      this.outgoing.delete(fileId);
+      this.outgoing.delete(item.fileId);
       return;
     }
 
@@ -2067,10 +2264,10 @@ class PairedSession {
     }
 
     if (type === F_DONE) {
-      const item = this.outgoing.get(fileId);
-      if (!item) return;
       let info = null;
       try { info = JSON.parse(decoder.decode(payload)); } catch {}
+      const item = this.findOutgoingByTid(info?.tid, fileId);
+      if (!item || item.state === "done" || item.state === "rejected") return;
       if (info?.ok && info.bytes === item.size) {
         item.state = "done";
         item.transferred = item.size;
@@ -2080,11 +2277,12 @@ class PairedSession {
         item.state = "error";
         item.error = info?.error || "Peer failed to save file";
       }
+      item.gen = (item.gen || 0) + 1;
       item.sendDone = true;
       item.slab = null;
       item.prefetch = null;
       updateTransferItem(item);
-      this.outgoing.delete(fileId);
+      this.outgoing.delete(item.fileId);
       return;
     }
 
@@ -2154,12 +2352,14 @@ class PairedSession {
       dir: "out",
       fileId,
       tid,
+      gen: 0,
       file,
       name: file.name || "file",
       size: file.size,
       type: file.type || "application/octet-stream",
       thumb: null,
       previewUrl,
+      previewFailed: false,
       ts,
       state: "waiting",
       transferred: 0,
@@ -2178,12 +2378,13 @@ class PairedSession {
     addTransferRow(item);
     try {
       const thumb = await generateThumbnail(file);
-      if (this.closed) return;
+      if (this.closed || item.state !== "waiting") return;
       item.thumb = thumb || null;
       const meta = { name: item.name, size: item.size, type: item.type, ts, tid };
       if (thumb) meta.thumb = thumb;
       await this.sendFrame(F_OFFER, fileId, encoder.encode(JSON.stringify(meta)));
     } catch (err) {
+      if (this.closed || item.state !== "waiting") return;
       item.state = "error";
       item.error = err?.message || String(err);
       updateTransferItem(item);
@@ -2204,24 +2405,39 @@ class PairedSession {
           await this.failIncomingFile(item, item.writeError);
           return;
         }
-        if (item.state !== "finishing" || !item.writable) return;
+        if (item.writeAborted || item.state !== "finishing" || !item.writable) return;
         await item.writable.close();
         item.writable = null;
         item.transferred = item.writtenBytes;
-        if (item.storage === "opfs" && item.opfsHandle) {
+        if (item.storage === "picker" && item.saveHandle) {
+          if (isImageType(item.type, item.name) && typeof item.saveHandle.getFile === "function") {
+            try {
+              const savedFile = await item.saveHandle.getFile();
+              if (item.writeAborted || item.state !== "finishing") return;
+              item.previewUrl = URL.createObjectURL(savedFile);
+              refreshThumb(item);
+            } catch {}
+          }
+        } else if (item.storage === "opfs" && item.opfsHandle) {
           const file = await item.opfsHandle.getFile();
-          if (isImageType(item.type, item.name)) {
+          if (item.writeAborted || item.state !== "finishing") return;
+          const isImg = isImageType(item.type, item.name);
+          if (isImg) {
             item.previewUrl = URL.createObjectURL(file);
             refreshThumb(item);
           }
           triggerDownload(file, item.name);
-          const partName = item.opfsName;
-          item.opfsName = null;
-          item.opfsHandle = null;
-          if (partName) setTimeout(() => { void opfsRemovePart(partName); }, 60_000);
+          // Keep OPFS backing file alive for image previews until cleanupItemStorage() runs.
+          if (!isImg) {
+            const partName = item.opfsName;
+            item.opfsName = null;
+            item.opfsHandle = null;
+            if (partName) setTimeout(() => { void opfsRemovePart(partName); }, 60_000);
+          }
         }
         item.saveHandle = null;
       } else {
+        if (item.writeAborted || item.state !== "finishing") return;
         const blob = new Blob(item.chunks, { type: item.type });
         item.chunks = [];
         if (isImageType(item.type, item.name)) {
@@ -2231,6 +2447,7 @@ class PairedSession {
         triggerDownload(blob, item.name);
       }
     } catch (err) {
+      if (item.writeAborted) return;
       await this.failIncomingFile(item, err?.message || String(err));
       return;
     }
@@ -2240,7 +2457,7 @@ class PairedSession {
     updateTransferItem(item);
     this.incoming.delete(item.fileId);
     try {
-      await this.sendFrame(F_DONE, item.fileId, encoder.encode(JSON.stringify({ ok: true, bytes: item.transferred })));
+      await this.sendFrame(F_DONE, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, ok: true, bytes: item.transferred })));
     } catch {}
   }
 
@@ -2253,7 +2470,7 @@ class PairedSession {
     updateTransferItem(item);
     this.incoming.delete(item.fileId);
     try {
-      await this.sendFrame(F_DONE, item.fileId, encoder.encode(JSON.stringify({ ok: false, error: message })));
+      await this.sendFrame(F_DONE, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, ok: false, error: message })));
     } catch {}
   }
 
@@ -2291,10 +2508,11 @@ class PairedSession {
     for (const item of this.outgoing.values()) {
       item.slab = null;
       item.prefetch = null;
+      item.gen = (item.gen || 0) + 1;
       if (item.state === "sending") {
         item.state = "paused";
         item.autoResume = !item.manualPause;
-        item.pauseReason = "Waiting for reconnect";
+        if (!item.manualPause) item.pauseReason = "Waiting for reconnect";
         item.transferred = Math.min(item.transferred, item.ackBytes || item.transferred);
         updateTransferItem(item);
       }
@@ -2303,7 +2521,7 @@ class PairedSession {
       if (item.state === "receiving" || item.state === "finishing") {
         item.state = "paused";
         item.autoResume = !item.manualPause;
-        item.pauseReason = "Waiting for reconnect";
+        if (!item.manualPause) item.pauseReason = "Waiting for reconnect";
         if (item.writable) {
           this.flushWriteBatch(item);
           item.flushPromise = item.writeChain.finally(() => {
@@ -2333,13 +2551,18 @@ class PairedSession {
         sessionEnded = false;
       }
     }
+    for (const item of timeline) {
+      if (item.kind === "file" && item.state === "waiting") {
+        updateTransferItem(item);
+      }
+    }
     if (notice) showAlert(notice);
     syncView();
   }
 }
 
 async function acceptIncomingFile(item) {
-  if (!session || item.state !== "waiting") return;
+  if (!session || item.state !== "waiting") return "skipped";
   clearAlert();
   item.state = "choosing";
   updateTransferItem(item);
@@ -2359,7 +2582,7 @@ async function acceptIncomingFile(item) {
       if (err?.name === "AbortError") {
         item.state = "waiting";
         updateTransferItem(item);
-        return;
+        return "aborted";
       }
       saveHandle = null;
       writable = null;
@@ -2378,7 +2601,7 @@ async function acceptIncomingFile(item) {
   if (!session || session.closed || item.state !== "choosing") {
     if (writable) await writable.abort().catch(() => {});
     if (opfsName) void opfsRemovePart(opfsName);
-    return;
+    return "aborted";
   }
 
   item.storage = storage;
@@ -2412,8 +2635,10 @@ async function acceptIncomingFile(item) {
       item.state = "finishing";
       await session.finishIncomingFile(item);
     }
+    return "ok";
   } catch (err) {
     await session.failIncomingFile(item, err?.message || String(err));
+    return "error";
   }
 }
 
@@ -2426,7 +2651,48 @@ async function rejectIncomingFile(item) {
   if (idx >= 0) timeline.splice(idx, 1);
   syncTimelineGrouping();
   updateTransferCounts();
-  try { await session.sendFrame(F_REJECT, item.fileId); } catch {}
+  try { await session.sendFrame(F_REJECT, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid }))); } catch {}
+}
+
+function discardPendingReconnect() {
+  const snap = pendingReconnect;
+  if (!snap) return;
+  pendingReconnect = null;
+  if (snap.timer) clearTimeout(snap.timer);
+  for (const t of snap.timeline) {
+    if (t.kind === "file") {
+      cleanupItemStorage(t);
+      revokeItemUrls(t);
+    }
+  }
+}
+
+function restorePendingReconnect(sess) {
+  const snap = pendingReconnect;
+  if (!snap || snap.session !== sess) return;
+  pendingReconnect = null;
+  if (snap.timer) clearTimeout(snap.timer);
+  const current = timeline.splice(0, timeline.length);
+  timeline.push(...snap.timeline, ...current);
+  for (const id of snap.seenIds) seenIncomingIds.add(id);
+  const firstCurrentNode = ui.chatLog.firstChild;
+  if (firstCurrentNode) ui.chatLog.insertBefore(snap.frag, firstCurrentNode);
+  else ui.chatLog.append(snap.frag);
+  if (!lastPeerAddress && snap.peerAddress) lastPeerAddress = snap.peerAddress;
+  if (!lastPeerNodeKey && snap.peerNodeKey) lastPeerNodeKey = snap.peerNodeKey;
+  if (!ui.msgInput.value && snap.draft) {
+    ui.msgInput.value = snap.draft;
+    autoGrowComposer();
+  }
+  syncTimelineGrouping();
+  updateTransferCounts();
+  for (const item of snap.timeline) {
+    if (item.kind === "file") updateTransferItem(item);
+  }
+  if (!sess.closed) {
+    sess.flushPendingTexts();
+    void sess.flushPendingTransfers();
+  }
 }
 
 function attachSession(conn, reader, { isReconnect = false } = {}) {
@@ -2435,17 +2701,51 @@ function attachSession(conn, reader, { isReconnect = false } = {}) {
     return;
   }
   clearAlert();
-  const samePeerReconnect = Boolean(isReconnect || (sessionEnded && lastPeerNodeKey));
+  discardPendingReconnect();
+  const peerKey = conn.peerNodeKey || "";
+  const matchesKnownPeer = Boolean(peerKey && (peerKey === lastPeerNodeKey || peerKey === lastPeerConnKey));
+  const samePeerReconnect = Boolean((isReconnect || sessionEnded) && matchesKnownPeer);
+  const wasEndedWithHistory = Boolean(sessionEnded && lastPeerNodeKey && timeline.length > 0 && !samePeerReconnect);
   sessionEnded = false;
-  if (!samePeerReconnect) {
+
+  let stagedSnap = null;
+  if (wasEndedWithHistory) {
+    // Park prior peer's chat out of timeline & DOM until F_HELLO proves this is the same peer.
+    const savedFrag = document.createDocumentFragment();
+    while (ui.chatLog.firstChild) savedFrag.append(ui.chatLog.firstChild);
+    stagedSnap = {
+      timeline: timeline.splice(0, timeline.length),
+      seenIds: Array.from(seenIncomingIds),
+      frag: savedFrag,
+      peerAddress: lastPeerAddress,
+      peerNodeKey: lastPeerNodeKey,
+      draft: ui.msgInput.value,
+      session: null,
+      timer: null,
+    };
+    seenIncomingIds.clear();
+    lastPeerAddress = "";
+    lastPeerNodeKey = "";
+    lastPeerConnKey = "";
+    ui.msgInput.value = "";
+  } else if (!samePeerReconnect) {
     resetTimeline();
     lastPeerAddress = "";
     lastPeerNodeKey = "";
+    lastPeerConnKey = "";
+    ui.msgInput.value = "";
   }
-  if (!lastPeerNodeKey && conn.peerNodeKey) lastPeerNodeKey = conn.peerNodeKey;
-  ui.msgInput.value = "";
+  if (peerKey) lastPeerConnKey = peerKey;
+  if (!lastPeerNodeKey && peerKey) lastPeerNodeKey = peerKey;
 
   session = new PairedSession(conn, reader);
+  if (stagedSnap) {
+    stagedSnap.session = session;
+    stagedSnap.timer = setTimeout(() => {
+      if (pendingReconnect === stagedSnap) discardPendingReconnect();
+    }, 5000);
+    pendingReconnect = stagedSnap;
+  }
   syncView();
   autoGrowComposer();
   void session.startReadLoop();
@@ -2899,9 +3199,11 @@ ui.reconnectBtn.addEventListener("click", () => {
 });
 
 ui.newSessionBtn.addEventListener("click", () => {
+  if (connecting) cancelConnect();
   sessionEnded = false;
   lastPeerAddress = "";
   lastPeerNodeKey = "";
+  lastPeerConnKey = "";
   resetTimeline();
   clearAlert();
   syncView();
@@ -2954,7 +3256,8 @@ ui.saveAllBtn.addEventListener("click", async () => {
   if (!session) return;
   const waiting = timeline.filter((t) => t.kind === "file" && t.dir === "in" && t.state === "waiting");
   for (const item of waiting) {
-    await acceptIncomingFile(item);
+    const res = await acceptIncomingFile(item);
+    if (res === "aborted") break;
   }
 });
 
@@ -2966,12 +3269,30 @@ ui.settingsDialog.addEventListener("click", (e) => {
   if (e.target === ui.settingsDialog) ui.settingsDialog.close();
 });
 
+ui.previewAction?.addEventListener("click", () => {
+  const item = previewCurrentItem;
+  if (!item) return;
+  if (item.dir === "in" && item.state === "waiting" && session && !session.closed) {
+    void acceptIncomingFile(item);
+  } else if (item.previewUrl) {
+    const a = document.createElement("a");
+    a.href = item.previewUrl;
+    a.download = item.name;
+    a.rel = "noopener";
+    a.style.display = "none";
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }
+});
 ui.previewClose.addEventListener("click", () => ui.previewDialog.close());
 ui.previewDialog.addEventListener("click", (e) => {
   if (e.target === ui.previewDialog) ui.previewDialog.close();
 });
 ui.previewDialog.addEventListener("close", () => {
+  previewCurrentItem = null;
   ui.previewImg.removeAttribute("src");
+  if (ui.previewAction) ui.previewAction.hidden = true;
 });
 
 ui.clearTransfers.addEventListener("click", clearFinishedTransfers);
@@ -3166,7 +3487,8 @@ window.addEventListener("hashchange", () => {
   }
 });
 
-window.addEventListener("pagehide", () => {
+window.addEventListener("pagehide", (event) => {
+  if (event?.persisted) return;
   closing = true;
   stopScanner();
   for (const t of timeline) {

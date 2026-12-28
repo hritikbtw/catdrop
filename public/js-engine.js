@@ -1132,7 +1132,16 @@ export async function createJsEngine({
 
   function ensureTxLanes(session, getUrl) {
     const txLanes = session?.txLanes;
-    if (!txLanes || txLanes.starting || txLanes.clients.length > 0) return;
+    if (!txLanes || txLanes.starting) return;
+    // Prune dead lanes so a network switch doesn't permanently degrade throughput to 1 socket.
+    for (let i = txLanes.clients.length - 1; i >= 0; i--) {
+      const c = txLanes.clients[i];
+      if (!c || c.closed || !c.ready) {
+        try { c?.close(); } catch {}
+        txLanes.clients.splice(i, 1);
+      }
+    }
+    if (txLanes.clients.length > 0) return;
     if (closed || session.stream.closed || session.stream.usingDC) return;
     const url = getUrl();
     if (!url) return;
@@ -1173,9 +1182,13 @@ export async function createJsEngine({
     const max = Math.min(keys.length, 12);
     for (let i = 0; i < max; i++) {
       const k = keys[i];
-      if (typeof k === "string" && /^[0-9a-f]{64}$/.test(k)) {
-        laneAliases.set(k, primaryHex);
-      }
+      if (typeof k !== "string" || !/^[0-9a-f]{64}$/.test(k)) continue;
+      if (k === primaryHex) continue;
+      const existingOwner = laneAliases.get(k);
+      if (existingOwner && existingOwner !== primaryHex) continue;
+      // Never let a peer alias another active peer's primary public key.
+      if (peerCiphers.has(k) || peers.has(`js:${k}`)) continue;
+      laneAliases.set(k, primaryHex);
     }
   }
 
@@ -1310,11 +1323,13 @@ export async function createJsEngine({
     derp.sendPacket(destPub, sealed);
   }
 
-  function sendEncryptedData(derp, destPub, cipher, plaintext, txLanes) {
+  function sendEncryptedData(derp, destPub, cipher, plaintext, txLanes, fallbackDerp = null) {
     if (txLanes?.acked && txLanes?.gcm && cipher.gcmSendKey) {
       void cipher.sealGcm(plaintext).then((sealed) => {
-        if (sealed && !closed && derp?.ready && !derp.closed) {
-          try { derp.sendPacket(destPub, sealed); } catch {}
+        if (!sealed || closed) return;
+        const target = derp?.ready && !derp.closed ? derp : fallbackDerp;
+        if (target?.ready && !target.closed) {
+          try { target.sendPacket(destPub, sealed); } catch {}
         }
       });
       return;
@@ -1381,6 +1396,7 @@ export async function createJsEngine({
     } catch {
       return;
     }
+    if (!msg || typeof msg !== "object") return;
 
     if (msg.type === "open") {
       if (sessions.has(sid)) return;
@@ -1394,7 +1410,7 @@ export async function createJsEngine({
       const sendData = (seq, chunk) => {
         const primary = isPake ? pakeDerp : listenDerp;
         const active = pickTxClient(primary, txLanes);
-        if (active?.ready) sendEncryptedData(active, peerPub, cipher, encodeData(sidBytes, seq, chunk), txLanes);
+        if (active?.ready) sendEncryptedData(active, peerPub, cipher, encodeData(sidBytes, seq, chunk), txLanes, primary);
       };
       const stream = new StreamConn({
         idBytes: sidBytes,
@@ -1756,6 +1772,7 @@ export async function createJsEngine({
     if (kind !== PKT_CTRL) return;
     let msg;
     try { msg = JSON.parse(dec.decode(body)); } catch { return; }
+    if (!msg || typeof msg !== "object") return;
     if (msg.type === "answer") {
       if (msg.restart && session.onRestartAnswer) void session.onRestartAnswer(msg.sdp);
       else if (session.onAnswer) void session.onAnswer(msg.sdp);
@@ -2012,9 +2029,11 @@ export async function createJsEngine({
       let targetPub;
       let targetKey;
       let cipher;
+      let pairedCode = null;
 
       if (isPairingCode(address)) {
         const code = normalizePairingCode(address);
+        pairedCode = code;
         const map = await ensureDerpMap(derpMapURL);
         const ids = sortedRegionIds(map);
         const { regionId, rxKeyPair } = derivePairingRendezvous(code, ids);
@@ -2056,7 +2075,7 @@ export async function createJsEngine({
       const sendData = (seq, chunk) => {
         const primary = dialClients.get(dialRegionId);
         const active = pickTxClient(primary, txLanes);
-        if (active?.ready) sendEncryptedData(active, targetPub, cipher, encodeData(sidBytes, seq, chunk), txLanes);
+        if (active?.ready) sendEncryptedData(active, targetPub, cipher, encodeData(sidBytes, seq, chunk), txLanes, primary);
       };
 
       const stream = new StreamConn({
@@ -2078,6 +2097,11 @@ export async function createJsEngine({
           closeTxLanes(txLanes);
           removeLaneAliasesFor(targetKey);
           sessions.delete(sid);
+          if (pairedCode) {
+            const activeClient = dialClients.get(dialRegionId) || client;
+            activeClient?._pairedCodes?.delete(pairedCode);
+            client?._pairedCodes?.delete(pairedCode);
+          }
           removePeerIfIdle(peerNodeKey);
         },
       });
