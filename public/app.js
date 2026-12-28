@@ -359,9 +359,33 @@ function formatPeerShort(key) {
   return clean.length >= 4 ? `peer·${clean.slice(0, 4)}` : `peer·${clean}`;
 }
 
+let lastViewportHeight = 0;
+function syncViewportHeight() {
+  const root = document.documentElement;
+  if (!root.classList.contains("in-session")) {
+    root.style.removeProperty("--app-height");
+    root.style.removeProperty("--app-offset-top");
+    lastViewportHeight = 0;
+    return;
+  }
+  const vv = window.visualViewport;
+  const h = Math.round(vv ? vv.height : window.innerHeight);
+  const top = Math.max(0, Math.round(vv ? vv.offsetTop : 0));
+  const stick = isNearBottom();
+  const shrank = lastViewportHeight > 0 && h < lastViewportHeight;
+  lastViewportHeight = h;
+  root.style.setProperty("--app-height", `${h}px`);
+  root.style.setProperty("--app-offset-top", `${top}px`);
+  if (shrank && stick) {
+    requestAnimationFrame(scrollChatToBottom);
+  }
+}
+
 function syncView() {
   const paired = Boolean(session);
   const showSession = paired || sessionEnded;
+  document.documentElement.classList.toggle("in-session", showSession);
+  document.body.classList.toggle("in-session", showSession);
   ui.shell.classList.toggle("in-session", showSession);
   ui.pairView.hidden = showSession;
   ui.sessionView.hidden = !showSession;
@@ -380,6 +404,7 @@ function syncView() {
     ui.peerTag.textContent = formatPeerShort(session.peerNodeKey);
   }
   ui.peerTag.hidden = !showSession || !ui.peerTag.textContent;
+  syncViewportHeight();
   updateConnectButton();
   updateEngineUI();
   updateTransferCounts();
@@ -1735,6 +1760,19 @@ ui.msgInput.addEventListener("keydown", (e) => {
     submitChatMessage();
   }
 });
+ui.msgInput.addEventListener("focus", () => {
+  syncViewportHeight();
+  setTimeout(syncViewportHeight, 120);
+  setTimeout(syncViewportHeight, 320);
+});
+ui.msgInput.addEventListener("blur", () => {
+  setTimeout(syncViewportHeight, 120);
+});
+window.addEventListener("resize", syncViewportHeight);
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", syncViewportHeight);
+  window.visualViewport.addEventListener("scroll", syncViewportHeight);
+}
 
 ui.attachBtn.addEventListener("click", () => ui.fileInput.click());
 
