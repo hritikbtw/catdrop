@@ -15,10 +15,12 @@ const F_DATA = 0x04;
 const F_DONE = 0x05;
 const F_CANCEL = 0x06;
 const F_BYE = 0x07;
+const F_TEXT = 0x08;
 
 const CHUNK_SIZE_FAST = 64 * 1024;
 const CHUNK_SIZE_DERP = 16 * 1024;
 const MAX_FRAME_LEN = 1024 * 1024;
+const MAX_TEXT_LEN = 64 * 1024;
 const DIAL_TIMEOUT_MS = 90_000;
 
 const encoder = new TextEncoder();
@@ -81,12 +83,17 @@ const ui = {
   previewSub: $("preview-sub"),
   previewImg: $("preview-img"),
   previewClose: $("preview-close"),
-  dropzone: $("dropzone"),
-  dropTitle: $("drop-title"),
+  peerTag: $("peer-tag"),
+  chatLog: $("chat-log"),
+  dropOverlay: $("drop-overlay"),
+  chatComposer: $("chat-composer"),
+  attachBtn: $("attach-btn"),
   fileInput: $("file-input"),
-  transfersList: $("transfers-list"),
-  transfersEmpty: $("transfers-empty"),
-  transfersCount: $("transfers-count"),
+  msgInput: $("msg-input"),
+  sendBtn: $("send-btn"),
+  disconnectedBar: $("disconnected-bar"),
+  disconnectedText: $("disconnected-text"),
+  newSessionBtn: $("new-session-btn"),
   saveAllBtn: $("save-all-btn"),
   clearTransfers: $("clear-transfers"),
   engineJsBtn: $("engine-js"),
@@ -103,6 +110,8 @@ const ui = {
 let runtime = null;
 let listener = null;
 let session = null; // Active bidirectional PairedSession
+let sessionEnded = false; // Keep chat visible after disconnect until dismissed
+let disconnectedLabel = "Peer disconnected. History is still here to read or copy.";
 let engineMode = "js";
 let bootSeq = 0;
 let fatalError = null;
@@ -111,10 +120,12 @@ let connecting = false;
 let connectAbort = null;
 let webRTCEnabled = ui.webrtcToggle.checked;
 let nextFileId = 1;
+let nextMsgId = 1;
+let dragDepth = 0;
 let pendingAutoConnect = null;
 
 const activePeers = new Map();
-const transfers = []; // Unified list of sent & received items (newest first)
+const timeline = []; // Chronological list of text messages & file items (oldest first)
 
 /* ---------- Helpers ---------- */
 
@@ -313,6 +324,9 @@ function renderTransport() {
   } else if (connecting) {
     setPath("connecting", "Pairing…", "Handshaking");
     ui.detailTransport.textContent = "Pairing…";
+  } else if (sessionEnded && !session) {
+    setPath("idle", "Disconnected", "");
+    ui.detailTransport.textContent = "Disconnected";
   } else if (!session) {
     setPath("idle", "Ready", "Not paired");
     ui.detailTransport.textContent = webRTCEnabled ? "WebRTC (STUN, DERP fallback)" : "DERP relay only";
@@ -331,13 +345,31 @@ function renderTransport() {
   }
 }
 
+function formatPeerShort(key) {
+  if (!key) return "";
+  const clean = String(key).replace(/^(nodekey:|js:)/, "");
+  return clean.length >= 4 ? `peer·${clean.slice(0, 4)}` : `peer·${clean}`;
+}
+
 function syncView() {
   const paired = Boolean(session);
-  ui.pairView.hidden = paired;
-  ui.sessionView.hidden = !paired;
+  const showSession = paired || sessionEnded;
+  ui.pairView.hidden = showSession;
+  ui.sessionView.hidden = !showSession;
   ui.disconnectBtn.hidden = !paired;
+  ui.chatComposer.hidden = !paired;
+  ui.disconnectedBar.hidden = !sessionEnded || paired;
+  ui.disconnectedText.textContent = disconnectedLabel;
+  if (!paired) {
+    ui.dropOverlay.hidden = true;
+    dragDepth = 0;
+  }
+  if (paired && session.peerNodeKey) {
+    ui.peerTag.textContent = formatPeerShort(session.peerNodeKey);
+  }
   updateConnectButton();
   updateEngineUI();
+  updateTransferCounts();
   renderTransport();
 }
 
@@ -490,7 +522,49 @@ function refreshThumb(item) {
   refs.thumb = next;
 }
 
-/* ---------- Transfer list UI ---------- */
+/* ---------- Chat timeline UI ---------- */
+
+function fmtClock(ts) {
+  const d = new Date(ts || Date.now());
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function dayKey(ts) {
+  const d = new Date(ts || Date.now());
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+function fmtDayLabel(ts) {
+  const d = new Date(ts || Date.now());
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const target = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((today - target) / 86_400_000);
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  return d.toLocaleDateString([], { month: "short", day: "numeric", year: d.getFullYear() === now.getFullYear() ? undefined : "numeric" });
+}
+
+function appendLinkifiedText(parent, text) {
+  const re = /(https?:\/\/[^\s<>"']+)/g;
+  let last = 0;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    let url = match[1];
+    while (url.length > 0 && /[.,);:!?]$/.test(url)) {
+      url = url.slice(0, -1);
+    }
+    if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = url;
+    parent.append(a);
+    last = match.index + url.length;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
 
 function transferStatusText(item) {
   const pct = item.size > 0 ? Math.min(100, Math.floor((item.transferred / item.size) * 100)) : 100;
@@ -515,26 +589,123 @@ function transferStatusText(item) {
   }
 }
 
+function isNearBottom() {
+  return ui.chatLog.scrollHeight - ui.chatLog.scrollTop - ui.chatLog.clientHeight < 96;
+}
+
+function scrollChatToBottom() {
+  ui.chatLog.scrollTop = ui.chatLog.scrollHeight;
+}
+
+function ensureChatEmptyState() {
+  const existing = ui.chatLog.querySelector(".chat-empty");
+  if (timeline.length === 0) {
+    if (!existing) {
+      const empty = document.createElement("div");
+      empty.className = "chat-empty";
+      empty.textContent = session
+        ? "Connected. Send a message or drop a file."
+        : "No messages in this session.";
+      ui.chatLog.append(empty);
+    } else {
+      existing.textContent = session
+        ? "Connected. Send a message or drop a file."
+        : "No messages in this session.";
+    }
+  } else if (existing) {
+    existing.remove();
+  }
+}
+
 function updateTransferCounts() {
-  ui.transfersCount.textContent = String(transfers.length);
-  ui.transfersEmpty.hidden = transfers.length > 0;
-  ui.transfersList.hidden = transfers.length === 0;
-  const finished = transfers.some((t) => t.state === "done" || t.state === "error" || t.state === "rejected");
-  ui.clearTransfers.hidden = !finished;
-  const waitingIn = transfers.filter((t) => t.dir === "in" && t.state === "waiting").length;
-  ui.saveAllBtn.hidden = waitingIn < 2;
+  const clearable = timeline.some((t) => {
+    if (t.kind === "text") return true;
+    return t.state === "done" || t.state === "error" || t.state === "rejected";
+  });
+  ui.clearTransfers.hidden = !clearable;
+  const waitingIn = timeline.filter((t) => t.kind === "file" && t.dir === "in" && t.state === "waiting").length;
+  ui.saveAllBtn.hidden = waitingIn < 2 || !session;
   if (waitingIn >= 2) ui.saveAllBtn.querySelector("span").textContent = `Save all (${waitingIn})`;
+  ensureChatEmptyState();
+}
+
+function appendTimelineRow(item, rowEl, shouldStick) {
+  const prev = timeline[timeline.length - 1];
+  const itemDay = dayKey(item.ts);
+  const prevDay = prev ? dayKey(prev.ts) : null;
+
+  if (itemDay !== prevDay) {
+    const dayEl = document.createElement("div");
+    dayEl.className = "chat-day";
+    dayEl.dataset.day = itemDay;
+    dayEl.textContent = fmtDayLabel(item.ts);
+    ui.chatLog.append(dayEl);
+  } else if (prev && prev.dir === item.dir && prev.refs?.time) {
+    rowEl.classList.add("grouped");
+    prev.refs.time.hidden = true;
+  }
+
+  timeline.push(item);
+  ui.chatLog.append(rowEl);
+  updateTransferCounts();
+  if (shouldStick || item.dir === "out") {
+    scrollChatToBottom();
+  }
+}
+
+function addTextMessage(item) {
+  item.kind = "text";
+  item.ts = item.ts || Date.now();
+  const stick = isNearBottom();
+
+  const row = document.createElement("div");
+  row.className = "chat-row";
+  row.dataset.dir = item.dir;
+  row.dataset.kind = "text";
+  row.dataset.state = item.state || "sent";
+
+  const bubble = document.createElement("div");
+  bubble.className = "chat-bubble";
+  appendLinkifiedText(bubble, item.text);
+
+  const time = document.createElement("span");
+  time.className = "chat-time";
+  time.textContent = item.state === "error" ? `Failed · ${item.error || "Not sent"}` : fmtClock(item.ts);
+
+  row.append(bubble, time);
+  item.refs = { root: row, bubble, time };
+  appendTimelineRow(item, row, stick);
+}
+
+function updateTextMessage(item) {
+  const refs = item.refs;
+  if (!refs) return;
+  refs.root.dataset.state = item.state || "sent";
+  refs.time.textContent = item.state === "error"
+    ? `Failed · ${item.error || "Not sent"}`
+    : fmtClock(item.ts);
+  if (item.state === "error") refs.time.hidden = false;
+  updateTransferCounts();
 }
 
 function addTransferRow(item) {
-  transfers.unshift(item);
-  const li = document.createElement("li");
-  li.className = "file-item";
-  li.dataset.dir = item.dir;
-  li.dataset.state = item.state;
+  item.kind = "file";
+  item.ts = item.ts || Date.now();
+  const stick = isNearBottom();
 
   const row = document.createElement("div");
-  row.className = "file-row";
+  row.className = "chat-row";
+  row.dataset.dir = item.dir;
+  row.dataset.kind = "file";
+  row.dataset.state = item.state;
+
+  const card = document.createElement("div");
+  card.className = "file-item";
+  card.dataset.dir = item.dir;
+  card.dataset.state = item.state;
+
+  const inner = document.createElement("div");
+  inner.className = "file-row";
 
   const thumb = renderThumbElement(item);
 
@@ -594,18 +765,24 @@ function addTransferRow(item) {
   doneIcon.setAttribute("aria-hidden", "true");
   actions.append(doneIcon);
 
-  row.append(thumb, main, actions);
-  li.append(row);
-  item.refs = { root: li, thumb, bar, status, saveBtn, discardBtn, doneIcon, dirPill };
-  ui.transfersList.prepend(li);
+  inner.append(thumb, main, actions);
+  card.append(inner);
+
+  const time = document.createElement("span");
+  time.className = "chat-time";
+  time.textContent = fmtClock(item.ts);
+
+  row.append(card, time);
+  item.refs = { root: row, card, thumb, bar, status, saveBtn, discardBtn, doneIcon, dirPill, time };
+  appendTimelineRow(item, row, stick);
   updateTransferItem(item);
-  updateTransferCounts();
 }
 
 function updateTransferItem(item) {
   const refs = item.refs;
   if (!refs) return;
   refs.root.dataset.state = item.state;
+  if (refs.card) refs.card.dataset.state = item.state;
   refs.status.textContent = transferStatusText(item);
   if (refs.saveBtn) refs.saveBtn.hidden = item.state !== "waiting";
   if (refs.discardBtn) refs.discardBtn.hidden = item.state !== "waiting";
@@ -625,15 +802,52 @@ function updateTransferItem(item) {
   updateTransferCounts();
 }
 
+function syncTimelineGrouping() {
+  for (const el of ui.chatLog.querySelectorAll(".chat-day")) el.remove();
+  let prev = null;
+  for (const item of timeline) {
+    const row = item.refs?.root;
+    if (!row) continue;
+    const itemDay = dayKey(item.ts);
+    const prevDay = prev ? dayKey(prev.ts) : null;
+    if (itemDay !== prevDay) {
+      const dayEl = document.createElement("div");
+      dayEl.className = "chat-day";
+      dayEl.dataset.day = itemDay;
+      dayEl.textContent = fmtDayLabel(item.ts);
+      ui.chatLog.insertBefore(dayEl, row);
+      row.classList.remove("grouped");
+    } else if (prev && prev.dir === item.dir) {
+      row.classList.add("grouped");
+      if (prev.refs?.time && prev.state !== "error") prev.refs.time.hidden = true;
+    } else {
+      row.classList.remove("grouped");
+    }
+    if (item.refs?.time) item.refs.time.hidden = false;
+    prev = item;
+  }
+}
+
+function resetTimeline() {
+  for (const t of timeline) {
+    if (t.kind === "file") revokeItemUrls(t);
+  }
+  timeline.length = 0;
+  ui.chatLog.replaceChildren();
+  updateTransferCounts();
+}
+
 function clearFinishedTransfers() {
-  for (let i = transfers.length - 1; i >= 0; i -= 1) {
-    const t = transfers[i];
-    if (t.state === "done" || t.state === "error" || t.state === "rejected") {
-      revokeItemUrls(t);
+  for (let i = timeline.length - 1; i >= 0; i -= 1) {
+    const t = timeline[i];
+    const removable = t.kind === "text" || t.state === "done" || t.state === "error" || t.state === "rejected";
+    if (removable) {
+      if (t.kind === "file") revokeItemUrls(t);
       t.refs?.root?.remove();
-      transfers.splice(i, 1);
+      timeline.splice(i, 1);
     }
   }
+  syncTimelineGrouping();
   updateTransferCounts();
 }
 
@@ -688,17 +902,39 @@ class PairedSession {
       }
     } finally {
       if (session === this) {
-        this.destroy(intentionalBye ? "Peer disconnected." : null);
+        this.destroy(null, intentionalBye ? "Peer disconnected. History is still here to read or copy." : "Connection closed. History is still here to read or copy.");
       }
     }
   }
 
   async dispatch(type, fileId, payload) {
+    if (type === F_TEXT) {
+      let msg;
+      try { msg = JSON.parse(decoder.decode(payload)); } catch { return; }
+      if (!msg || typeof msg.text !== "string") return;
+      const text = msg.text.replace(/\r\n?/g, "\n").trim();
+      if (!text || text.length > MAX_TEXT_LEN) return;
+      const ts = typeof msg.ts === "number" && Number.isFinite(msg.ts) ? msg.ts : Date.now();
+      addTextMessage({
+        kind: "text",
+        dir: "in",
+        msgId: msg.id || fileId,
+        text,
+        ts,
+        state: "sent",
+        error: null,
+        refs: null,
+      });
+      return;
+    }
+
     if (type === F_OFFER) {
       let meta;
       try { meta = JSON.parse(decoder.decode(payload)); } catch { return; }
       if (!meta || typeof meta.name !== "string" || !Number.isSafeInteger(meta.size) || meta.size < 0) return;
+      const ts = typeof meta.ts === "number" && Number.isFinite(meta.ts) ? meta.ts : Date.now();
       const item = {
+        kind: "file",
         dir: "in",
         fileId,
         name: cleanFilename(meta.name),
@@ -706,6 +942,7 @@ class PairedSession {
         type: typeof meta.type === "string" ? meta.type : "application/octet-stream",
         thumb: validateThumbDataUrl(meta.thumb),
         previewUrl: null,
+        ts,
         state: "waiting",
         transferred: 0,
         rate: 0,
@@ -802,11 +1039,45 @@ class PairedSession {
     }
   }
 
+  async sendText(rawText) {
+    if (this.closed) return;
+    const text = String(rawText ?? "").replace(/\r\n?/g, "\n").trim();
+    if (!text) return;
+    if (text.length > MAX_TEXT_LEN) {
+      showAlert(`Message is too long (max ${Math.round(MAX_TEXT_LEN / 1024)} KB).`);
+      return;
+    }
+    const msgId = nextMsgId++;
+    const ts = Date.now();
+    const item = {
+      kind: "text",
+      dir: "out",
+      msgId,
+      text,
+      ts,
+      state: "sending",
+      error: null,
+      refs: null,
+    };
+    addTextMessage(item);
+    try {
+      await this.sendFrame(F_TEXT, msgId, encoder.encode(JSON.stringify({ id: msgId, text, ts })));
+      item.state = "sent";
+      updateTextMessage(item);
+    } catch (err) {
+      item.state = "error";
+      item.error = err?.message || String(err);
+      updateTextMessage(item);
+    }
+  }
+
   async offerFile(file) {
     if (this.closed) return;
     const fileId = nextFileId++;
+    const ts = Date.now();
     const previewUrl = isImageType(file.type, file.name) ? URL.createObjectURL(file) : null;
     const item = {
+      kind: "file",
       dir: "out",
       fileId,
       file,
@@ -815,6 +1086,7 @@ class PairedSession {
       type: file.type || "application/octet-stream",
       thumb: null,
       previewUrl,
+      ts,
       state: "waiting",
       transferred: 0,
       rate: 0,
@@ -829,7 +1101,7 @@ class PairedSession {
     try {
       const thumb = await generateThumbnail(file);
       if (this.closed) return;
-      const meta = { name: item.name, size: item.size, type: item.type };
+      const meta = { name: item.name, size: item.size, type: item.type, ts };
       if (thumb) meta.thumb = thumb;
       await this.sendFrame(F_OFFER, fileId, encoder.encode(JSON.stringify(meta)));
     } catch (err) {
@@ -919,10 +1191,10 @@ class PairedSession {
   async disconnect() {
     if (this.closed) return;
     try { await this.sendFrame(F_BYE, 0); } catch {}
-    this.destroy(null);
+    this.destroy(null, "Session ended. History is still here to read or copy.");
   }
 
-  destroy(notice) {
+  destroy(notice, endedText = null) {
     if (this.closed) return;
     this.closed = true;
     for (const item of this.outgoing.values()) {
@@ -945,7 +1217,15 @@ class PairedSession {
     this.outgoing.clear();
     this.incoming.clear();
     void this.conn.close().catch(() => {});
-    if (session === this) session = null;
+    if (session === this) {
+      session = null;
+      if (timeline.length > 0 && !closing) {
+        sessionEnded = true;
+        disconnectedLabel = endedText || "Peer disconnected. History is still here to read or copy.";
+      } else {
+        sessionEnded = false;
+      }
+    }
     if (notice) showAlert(notice);
     syncView();
   }
@@ -999,8 +1279,9 @@ async function rejectIncomingFile(item) {
   session.incoming.delete(item.fileId);
   revokeItemUrls(item);
   item.refs?.root?.remove();
-  const idx = transfers.indexOf(item);
-  if (idx >= 0) transfers.splice(idx, 1);
+  const idx = timeline.indexOf(item);
+  if (idx >= 0) timeline.splice(idx, 1);
+  syncTimelineGrouping();
   updateTransferCounts();
   try { await session.sendFrame(F_REJECT, item.fileId); } catch {}
 }
@@ -1011,13 +1292,10 @@ function attachSession(conn, reader) {
     return;
   }
   clearAlert();
-  // Clear finished items from any prior session; keep fresh room clean.
-  for (const t of transfers) {
-    revokeItemUrls(t);
-    t.refs?.root?.remove();
-  }
-  transfers.length = 0;
-  updateTransferCounts();
+  sessionEnded = false;
+  resetTimeline();
+  ui.msgInput.value = "";
+  autoGrowComposer();
 
   session = new PairedSession(conn, reader);
   syncView();
@@ -1412,6 +1690,36 @@ ui.disconnectBtn.addEventListener("click", () => {
   if (session) void session.disconnect();
 });
 
+function autoGrowComposer() {
+  ui.msgInput.style.height = "auto";
+  ui.msgInput.style.height = `${Math.min(120, ui.msgInput.scrollHeight)}px`;
+  ui.sendBtn.disabled = !session || !ui.msgInput.value.trim();
+}
+
+function submitChatMessage() {
+  if (!session) return;
+  const text = ui.msgInput.value;
+  if (!text.trim()) return;
+  void session.sendText(text);
+  ui.msgInput.value = "";
+  autoGrowComposer();
+  ui.msgInput.focus();
+}
+
+ui.chatComposer.addEventListener("submit", (e) => {
+  e.preventDefault();
+  submitChatMessage();
+});
+ui.msgInput.addEventListener("input", autoGrowComposer);
+ui.msgInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    submitChatMessage();
+  }
+});
+
+ui.attachBtn.addEventListener("click", () => ui.fileInput.click());
+
 ui.fileInput.addEventListener("change", () => {
   if (session && ui.fileInput.files?.length) {
     for (const file of ui.fileInput.files) void session.offerFile(file);
@@ -1419,35 +1727,32 @@ ui.fileInput.addEventListener("change", () => {
   ui.fileInput.value = "";
 });
 
-ui.dropzone.addEventListener("click", () => ui.fileInput.click());
-ui.dropzone.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" || e.key === " ") {
-    e.preventDefault();
-    ui.fileInput.click();
-  }
+ui.newSessionBtn.addEventListener("click", () => {
+  sessionEnded = false;
+  resetTimeline();
+  clearAlert();
+  syncView();
 });
 
-let dragDepth = 0;
-const DEFAULT_DROP_HTML = ui.dropTitle.innerHTML;
 function setDropDragging(active) {
-  ui.dropzone.classList.toggle("dragging", active);
-  ui.dropTitle.innerHTML = active ? "Release to send" : DEFAULT_DROP_HTML;
+  ui.dropOverlay.hidden = !(active && session);
 }
 window.addEventListener("dragenter", (e) => {
-  if (!e.dataTransfer?.types?.includes("Files")) return;
+  if (!session || !e.dataTransfer?.types?.includes("Files")) return;
   e.preventDefault();
   dragDepth += 1;
   setDropDragging(true);
 });
 window.addEventListener("dragover", (e) => {
-  if (!e.dataTransfer?.types?.includes("Files")) return;
+  if (!session || !e.dataTransfer?.types?.includes("Files")) return;
   e.preventDefault();
 });
 window.addEventListener("dragleave", () => {
+  if (!dragDepth) return;
   dragDepth = Math.max(0, dragDepth - 1);
   if (dragDepth === 0) setDropDragging(false);
 });
-ui.dropzone.addEventListener("drop", (e) => {
+ui.sessionView.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   setDropDragging(false);
@@ -1461,9 +1766,11 @@ window.addEventListener("drop", (e) => {
   setDropDragging(false);
 });
 
-// Paste screenshots/files directly when paired.
+// Paste screenshots/files directly when paired (including inside the chat box).
 window.addEventListener("paste", (e) => {
-  if (!session || e.target?.tagName === "INPUT" || e.target?.tagName === "TEXTAREA") return;
+  if (!session) return;
+  const target = e.target;
+  if (target?.tagName === "INPUT" || (target?.tagName === "TEXTAREA" && target !== ui.msgInput)) return;
   const files = Array.from(e.clipboardData?.files || []);
   if (!files.length) return;
   e.preventDefault();
@@ -1472,7 +1779,7 @@ window.addEventListener("paste", (e) => {
 
 ui.saveAllBtn.addEventListener("click", async () => {
   if (!session) return;
-  const waiting = transfers.filter((t) => t.dir === "in" && t.state === "waiting");
+  const waiting = timeline.filter((t) => t.kind === "file" && t.dir === "in" && t.state === "waiting");
   for (const item of waiting) {
     await acceptIncomingFile(item);
   }
@@ -1692,12 +1999,14 @@ void boot(initialHash?.targetEngine || "js");
 
 // Read-only debug/test hook.
 window.__catdrop = {
-  transfers,
+  timeline,
+  get transfers() { return timeline.filter((t) => t.kind === "file"); },
   get engineMode() { return engineMode; },
   get runtime() { return runtime; },
   get listener() { return listener; },
   get session() { return session; },
   get paired() { return Boolean(session); },
+  get sessionEnded() { return sessionEnded; },
   get activePeers() { return activePeers; },
   get webRTCEnabled() { return webRTCEnabled; },
   get inviteLink() { return inviteLink(); },

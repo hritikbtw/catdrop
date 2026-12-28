@@ -114,38 +114,47 @@
         <div class="connect-action">
           <button type="button" class="btn btn-primary btn-full" id="connect-btn" disabled>Connect</button>
         </div>
-        <p class="connect-hint" id="connect-hint">Once paired, both devices can send and receive any file freely over the same encrypted connection.</p>
+        <p class="connect-hint" id="connect-hint">Once paired, both devices can chat and share files freely over the same encrypted connection.</p>
       </section>
     </main>
 
-    <!-- State 2: Paired two-way session -->
+    <!-- State 2: Paired two-way chat session -->
     <main class="workspace session-view" id="session-view" hidden>
-      <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose files, paste, or drop files here to send">
-        <input type="file" id="file-input" multiple hidden>
-        <span class="drop-badge" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M12 15V3m0 0-5 5m5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </span>
-        <span class="drop-copy">
-          <strong id="drop-title">Drop files here or <u>browse</u></strong>
-          <span class="drop-sub">Any file type · or press <kbd>Ctrl</kbd>+<kbd>V</kbd> to paste</span>
-        </span>
+      <div class="chat-head">
+        <div class="chat-head-left">
+          <span class="chat-title">Session</span>
+          <span class="peer-tag mono" id="peer-tag"></span>
+        </div>
+        <div class="chat-head-right">
+          <button type="button" class="btn btn-sm btn-primary" id="save-all-btn" hidden>
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Save all</span>
+          </button>
+          <button type="button" class="text-btn subtle" id="clear-transfers" hidden>Clear</button>
+        </div>
       </div>
 
-      <section class="transfers-section" aria-labelledby="transfers-title">
-        <div class="queue-head">
-          <h2 id="transfers-title">Transfers</h2>
-          <div class="queue-head-right">
-            <button type="button" class="btn btn-sm btn-primary" id="save-all-btn" hidden>
-              <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span>Save all</span>
-            </button>
-            <button type="button" class="text-btn subtle" id="clear-transfers" hidden>Clear finished</button>
-            <span class="count" id="transfers-count">0</span>
-          </div>
-        </div>
-        <ul class="file-list" id="transfers-list"></ul>
-        <p class="empty" id="transfers-empty">Connected. Drop a file above to send, or wait for incoming files.</p>
-      </section>
+      <div class="chat-log" id="chat-log" role="log" aria-live="polite" aria-label="Chat messages and files"></div>
+
+      <div class="drop-overlay" id="drop-overlay" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0-5 5m5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <strong>Drop files to send</strong>
+        <span>They'll appear right in the chat</span>
+      </div>
+
+      <form class="chat-composer" id="chat-composer" autocomplete="off">
+        <input type="file" id="file-input" multiple hidden>
+        <button type="button" class="composer-icon-btn" id="attach-btn" title="Attach files" aria-label="Attach files">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <textarea id="msg-input" class="chat-input" rows="1" placeholder="Message…" aria-label="Message"></textarea>
+        <button type="submit" class="btn btn-primary composer-send" id="send-btn" disabled>Send</button>
+      </form>
+
+      <div class="disconnected-bar" id="disconnected-bar" hidden>
+        <span id="disconnected-text">Peer disconnected. History is still here to read or copy.</span>
+        <button type="button" class="btn btn-sm btn-primary" id="new-session-btn">New session</button>
+      </div>
     </main>
 
     <details class="details">
