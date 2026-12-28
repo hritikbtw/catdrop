@@ -43,8 +43,8 @@ const DERP_WINDOW_MAX = 100;
 const DERP_OOO_MAX = 300;
 const DERP_TX_LANES = 7;
 const DERP_RETRY_MS = 450;
-const DERP_RETRY_MAX_MS = 2500;
-const DERP_MAX_RETRIES = 10;
+const DERP_RETRY_MAX_MS = 4000;
+const DERP_MAX_RETRIES = 12;
 const DC_CHUNK_SIZE = 64 * 1024;
 const DC_BUFFERED_HIGH = 1024 * 1024;
 const DC_BUFFERED_LOW = 512 * 1024;
@@ -665,7 +665,8 @@ class StreamConn {
         }
       }
       for (const [seq, entry] of this.derpUnacked) {
-        const wait = Math.min(DERP_RETRY_MAX_MS, DERP_RETRY_MS * Math.pow(1.4, entry.retries));
+        const base = this.derpSmRtt > 0 ? Math.max(DERP_RETRY_MS, this.derpSmRtt * 2.5) : DERP_RETRY_MS;
+        const wait = Math.min(DERP_RETRY_MAX_MS, base * Math.pow(1.4, entry.retries));
         if (now - entry.sentAt < wait) continue;
         if (entry.retries >= DERP_MAX_RETRIES) {
           this.fail(new Error("Connection lost."));
@@ -739,9 +740,14 @@ class StreamConn {
     } else if (msg.type === "ack") {
       const next = Number(msg.next);
       if (Number.isFinite(next) && next > 0) {
+        const now = performance.now();
         let freed = false;
-        for (const seq of Array.from(this.derpUnacked.keys())) {
+        for (const [seq, entry] of Array.from(this.derpUnacked.entries())) {
           if (seq < next) {
+            if (entry.retries === 0) {
+              const sample = Math.max(10, Math.min(2000, now - entry.sentAt));
+              this.derpSmRtt = this.derpSmRtt > 0 ? this.derpSmRtt * 0.8 + sample * 0.2 : sample;
+            }
             this.derpUnacked.delete(seq);
             freed = true;
           }
@@ -956,7 +962,11 @@ class StreamConn {
 
   async close(reason = null) {
     if (this.closed) return;
-    try { this.sendControl(reason ? { type: "close", reason } : { type: "close" }); } catch {}
+    const msg = reason ? { type: "close", reason } : { type: "close" };
+    try { this.sendControl(msg); } catch {}
+    if (this.dcHealthy()) {
+      try { this.sendCtrlRemote(msg); } catch {}
+    }
     this.closed = true;
     this.wakeRecvWaiters();
     this.wakeCreditWaiters();

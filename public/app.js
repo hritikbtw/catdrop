@@ -20,19 +20,24 @@ const F_HELLO = 0x09;
 const F_MSG_ACK = 0x0a;
 const F_PING = 0x0b;
 const F_PONG = 0x0c;
+const F_RESUME = 0x0d;
+const F_PAUSE = 0x0e;
+const F_PROG = 0x0f;
 
 const CHUNK_SIZE_FAST = 256 * 1024;
 const CHUNK_SIZE_DERP = 30 * 1024;
 const MAX_FRAME_LEN = 1024 * 1024;
 const SMALL_FILE_PRIORITY_BYTES = 256 * 1024;
-const MAX_INCOMING_PENDING_WRITE = 8 * 1024 * 1024;
+const WRITE_BATCH_BYTES = 1024 * 1024;
+const MAX_INCOMING_PENDING_WRITE = 16 * 1024 * 1024;
 const READ_SLAB_BYTES = 1024 * 1024;
+const PROG_REPORT_MS = 250;
 const MAX_TEXT_LEN = 64 * 1024;
 const DIAL_TIMEOUT_MS = 90_000;
 const MSG_RETRY_MS = 2500;
 const MSG_MAX_RETRIES = 6;
 const HEARTBEAT_MS = 3000;
-const HEARTBEAT_TIMEOUT_MS = 10_000;
+const HEARTBEAT_TIMEOUT_MS = 15_000;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -556,6 +561,91 @@ function revokeItemUrls(item) {
   }
 }
 
+function makeTransferId() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function opfsGetRoot() {
+  if (!navigator.storage?.getDirectory) return null;
+  try { return await navigator.storage.getDirectory(); } catch { return null; }
+}
+
+async function opfsCreatePart(tid) {
+  const root = await opfsGetRoot();
+  if (!root) return null;
+  const name = `catdrop-part-${tid}`;
+  try {
+    const handle = await root.getFileHandle(name, { create: true });
+    const writable = await handle.createWritable();
+    return { name, handle, writable };
+  } catch {
+    return null;
+  }
+}
+
+async function opfsRemovePart(name) {
+  if (!name) return;
+  const root = await opfsGetRoot();
+  if (!root) return;
+  try { await root.removeEntry(name); } catch {}
+}
+
+async function opfsSweepOrphans() {
+  const root = await opfsGetRoot();
+  if (!root || typeof root.entries !== "function") return;
+  try {
+    for await (const [name] of root.entries()) {
+      if (name.startsWith("catdrop-part-")) {
+        try { await root.removeEntry(name); } catch {}
+      }
+    }
+  } catch {}
+}
+
+function cleanupItemStorage(item) {
+  if (!item) return;
+  if (item.writable) {
+    const w = item.writable;
+    item.writable = null;
+    void w.abort().catch(() => {});
+  }
+  if (item.opfsName) {
+    const n = item.opfsName;
+    item.opfsName = null;
+    item.opfsHandle = null;
+    void opfsRemovePart(n);
+  }
+  item.saveHandle = null;
+  item.writeBatch = null;
+  item.writeBatchLen = 0;
+  item.chunks = [];
+}
+
+function truncateMemoryChunks(item, offset) {
+  if (!item.chunks || !item.chunks.length) {
+    item.chunks = [];
+    item.writtenBytes = 0;
+    return;
+  }
+  let acc = 0;
+  const kept = [];
+  for (const c of item.chunks) {
+    if (acc >= offset) break;
+    if (acc + c.length <= offset) {
+      kept.push(c);
+      acc += c.length;
+    } else {
+      kept.push(c.subarray(0, offset - acc));
+      acc = offset;
+      break;
+    }
+  }
+  item.chunks = kept;
+  item.writtenBytes = acc;
+}
+
 function openPreview(item) {
   const src = item.previewUrl || item.thumb;
   if (!src) return;
@@ -676,12 +766,29 @@ function appendLinkifiedText(parent, text) {
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
 }
 
+function fmtEta(bytesLeft, rate) {
+  if (!Number.isFinite(bytesLeft) || bytesLeft <= 0 || !Number.isFinite(rate) || rate <= 1024) return "";
+  const sec = Math.ceil(bytesLeft / rate);
+  if (sec < 60) return `~${sec}s left`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m < 60) return s ? `~${m}m ${s}s left` : `~${m}m left`;
+  const h = Math.floor(m / 60);
+  return `~${h}h ${m % 60}m left`;
+}
+
 function transferStatusText(item) {
-  const pct = item.size > 0 ? Math.min(100, Math.floor((item.transferred / item.size) * 100)) : 100;
+  const rawPct = item.size > 0 ? Math.floor((item.transferred / item.size) * 100) : 100;
+  const pct = item.state === "done" ? 100 : Math.min(item.transferred >= item.size ? 99 : 99, Math.max(0, rawPct));
+  const rem = Math.max(0, item.size - item.transferred);
+  const eta = fmtEta(rem, item.rate);
   if (item.dir === "out") {
     switch (item.state) {
       case "waiting": return "Waiting for peer to save";
-      case "sending": return `${pct}% · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)} · ${fmtRate(item.rate)}`;
+      case "sending":
+        if (item.size > 0 && item.transferred >= item.size) return `Finishing… · ${fmtBytes(item.size)}`;
+        return `${pct}% · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)} · ${fmtRate(item.rate)}${eta ? ` · ${eta}` : ""}`;
+      case "paused": return `Paused · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)}${item.pauseReason ? ` · ${item.pauseReason}` : ""}`;
       case "done": return `Sent${item.elapsedMs ? ` in ${fmtDuration(item.elapsedMs)}` : ""}`;
       case "rejected": return "Declined by peer";
       case "error": return `Failed: ${item.error || "Unknown error"}`;
@@ -691,7 +798,9 @@ function transferStatusText(item) {
     switch (item.state) {
       case "waiting": return "Ready to save";
       case "choosing": return "Choose save location…";
-      case "receiving": return `${pct}% · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)} · ${fmtRate(item.rate)}${item.memory ? " · memory" : ""}`;
+      case "receiving": return `${pct}% · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)} · ${fmtRate(item.rate)}${eta ? ` · ${eta}` : ""}${item.storage === "memory" ? " · memory" : ""}`;
+      case "finishing": return `Finishing… · ${fmtBytes(item.size)}`;
+      case "paused": return `Paused · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)}${item.pauseReason ? ` · ${item.pauseReason}` : ""}`;
       case "done": return `Saved${item.elapsedMs ? ` in ${fmtDuration(item.elapsedMs)}` : ""}`;
       case "error": return `Failed: ${item.error || "Unknown error"}`;
       default: return item.state;
@@ -943,6 +1052,37 @@ function addTransferRow(item) {
     actions.append(saveBtn, discardBtn);
   }
 
+  const pauseBtn = document.createElement("button");
+  pauseBtn.type = "button";
+  pauseBtn.className = "text-btn subtle";
+  pauseBtn.textContent = "Pause";
+  pauseBtn.hidden = true;
+  pauseBtn.addEventListener("click", () => { void session?.pauseTransfer(item); });
+
+  const resumeBtn = document.createElement("button");
+  resumeBtn.type = "button";
+  resumeBtn.className = "btn btn-sm btn-primary";
+  resumeBtn.textContent = "Resume";
+  resumeBtn.hidden = true;
+  resumeBtn.addEventListener("click", () => { void session?.resumeTransfer(item); });
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "text-btn subtle";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.hidden = true;
+  cancelBtn.addEventListener("click", () => {
+    if (session && !session.closed) {
+      void session.cancelTransfer(item);
+    } else {
+      cleanupItemStorage(item);
+      item.state = "error";
+      item.error = "Cancelled";
+      updateTransferItem(item);
+    }
+  });
+  actions.append(pauseBtn, resumeBtn, cancelBtn);
+
   const doneIcon = document.createElement("span");
   doneIcon.className = "status-icon";
   doneIcon.innerHTML = ICONS.check;
@@ -958,7 +1098,7 @@ function addTransferRow(item) {
   time.textContent = fmtClock(item.ts);
 
   row.append(card, time);
-  item.refs = { root: row, card, photo, thumb, bar, status, saveBtn, discardBtn, doneIcon, dirPill, time };
+  item.refs = { root: row, card, photo, thumb, bar, status, saveBtn, discardBtn, pauseBtn, resumeBtn, cancelBtn, doneIcon, dirPill, time };
   appendTimelineRow(item, row, stick);
   updateTransferItem(item);
 }
@@ -969,14 +1109,24 @@ function updateTransferItem(item) {
   refs.root.dataset.state = item.state;
   if (refs.card) refs.card.dataset.state = item.state;
   refs.status.textContent = transferStatusText(item);
+  const connected = Boolean(session && !session.closed);
   if (refs.saveBtn) refs.saveBtn.hidden = item.state !== "waiting";
   if (refs.discardBtn) refs.discardBtn.hidden = item.state !== "waiting";
+  if (refs.pauseBtn) refs.pauseBtn.hidden = !connected || (item.state !== "sending" && item.state !== "receiving");
+  if (refs.resumeBtn) refs.resumeBtn.hidden = !connected || item.state !== "paused";
+  if (refs.cancelBtn) {
+    const showCancel = item.state === "sending" || item.state === "receiving" || item.state === "paused" || (item.dir === "out" && item.state === "waiting");
+    refs.cancelBtn.hidden = !showCancel;
+  }
   if (refs.doneIcon) refs.doneIcon.hidden = item.state !== "done";
   if (refs.dirPill) {
     const label = refs.dirPill.querySelector("span");
     if (label) {
-      if (item.dir === "in") label.textContent = item.state === "done" ? "Received" : "Incoming";
-      else label.textContent = item.state === "done" ? "Sent" : "Sending";
+      if (item.dir === "in") {
+        label.textContent = item.state === "done" ? "Received" : item.state === "paused" ? "Paused" : "Incoming";
+      } else {
+        label.textContent = item.state === "done" ? "Sent" : item.state === "paused" ? "Paused" : "Sending";
+      }
     }
   }
   let pct = 0;
@@ -1017,7 +1167,10 @@ function syncTimelineGrouping() {
 
 function resetTimeline() {
   for (const t of timeline) {
-    if (t.kind === "file") revokeItemUrls(t);
+    if (t.kind === "file") {
+      cleanupItemStorage(t);
+      revokeItemUrls(t);
+    }
   }
   timeline.length = 0;
   seenIncomingIds.clear();
@@ -1030,7 +1183,10 @@ function clearFinishedTransfers() {
     const t = timeline[i];
     const removable = t.kind === "text" || t.state === "done" || t.state === "error" || t.state === "rejected";
     if (removable) {
-      if (t.kind === "file") revokeItemUrls(t);
+      if (t.kind === "file") {
+        cleanupItemStorage(t);
+        revokeItemUrls(t);
+      }
       t.refs?.root?.remove();
       timeline.splice(i, 1);
     }
@@ -1072,6 +1228,7 @@ class PairedSession {
     this.lastRecvAt = performance.now();
     this.sendHello();
     this.flushPendingTexts();
+    void this.flushPendingTransfers();
     this.heartbeatTimer = setInterval(() => {
       if (this.closed) return;
       void this.sendFrame(F_PING, 0).catch(() => {});
@@ -1149,6 +1306,248 @@ class PairedSession {
         this.unackedTexts.set(item.msgId, { item, sentAt: now, retries: 0 });
         this.writeTextFrame(item);
       }
+    }
+  }
+
+  findOutgoingByTid(tid, fileId = null) {
+    if (tid) {
+      for (const it of this.outgoing.values()) {
+        if (it.tid === tid) return it;
+      }
+      for (const it of timeline) {
+        if (it.kind === "file" && it.dir === "out" && it.tid === tid) return it;
+      }
+    }
+    if (fileId !== null) return this.outgoing.get(fileId) || null;
+    return null;
+  }
+
+  findIncomingByTid(tid, fileId = null) {
+    if (tid) {
+      for (const it of this.incoming.values()) {
+        if (it.tid === tid) return it;
+      }
+      for (const it of timeline) {
+        if (it.kind === "file" && it.dir === "in" && it.tid === tid) return it;
+      }
+    }
+    if (fileId !== null) return this.incoming.get(fileId) || null;
+    return null;
+  }
+
+  async flushPendingTransfers() {
+    for (const item of timeline) {
+      if (this.closed || item.kind !== "file") continue;
+      if (item.dir === "out") {
+        if (item.state === "waiting" && item.file) {
+          this.outgoing.set(item.fileId, item);
+          const meta = { name: item.name, size: item.size, type: item.type, ts: item.ts, tid: item.tid };
+          if (item.thumb) meta.thumb = item.thumb;
+          void this.sendFrame(F_OFFER, item.fileId, encoder.encode(JSON.stringify(meta))).catch(() => {});
+        } else if (item.state === "paused" && item.file) {
+          // Wait for receiver's F_RESUME offset; show Resume/Cancel buttons cleanly.
+          this.outgoing.set(item.fileId, item);
+          updateTransferItem(item);
+        }
+      } else if (item.dir === "in") {
+        if (item.state === "waiting") {
+          this.incoming.set(item.fileId, item);
+          updateTransferItem(item);
+        } else if (item.state === "paused") {
+          this.incoming.set(item.fileId, item);
+          if (item.flushPromise) {
+            await item.flushPromise.catch(() => {});
+            if (this.closed) return;
+          }
+          if (item.writtenBytes >= item.size && item.size >= 0 && (item.writable || item.opfsHandle || item.chunks?.length)) {
+            item.transferred = item.writtenBytes;
+            item.state = "finishing";
+            void this.finishIncomingFile(item);
+            continue;
+          }
+          if (item.autoResume) {
+            await this.resumeTransfer(item);
+          } else {
+            updateTransferItem(item);
+          }
+        }
+      }
+    }
+  }
+
+  flushWriteBatch(item) {
+    if (!item || !item.writable || !item.writeBatch || !item.writeBatch.length) return;
+    const batch = item.writeBatch;
+    const batchLen = item.writeBatchLen;
+    item.writeBatch = [];
+    item.writeBatchLen = 0;
+    let chunk;
+    if (batch.length === 1) {
+      chunk = batch[0];
+    } else {
+      chunk = new Uint8Array(batchLen);
+      let off = 0;
+      for (const b of batch) {
+        chunk.set(b, off);
+        off += b.length;
+      }
+    }
+    item.pendingWriteBytes += batchLen;
+    item.writeChain = item.writeChain
+      .then(async () => {
+        if (!item.writable || item.writeAborted) return;
+        await item.writable.write(chunk);
+        item.writtenBytes += batchLen;
+      })
+      .catch((err) => {
+        if (!item.writeError) item.writeError = err?.message || String(err);
+      })
+      .finally(() => {
+        item.pendingWriteBytes = Math.max(0, item.pendingWriteBytes - batchLen);
+      });
+  }
+
+  reportProgress(item, force = false) {
+    if (this.closed || item.dir !== "in" || item.state !== "receiving") return;
+    const now = performance.now();
+    if (!force && now - (item.lastProgAt || 0) < PROG_REPORT_MS) return;
+    item.lastProgAt = now;
+    const payload = encoder.encode(JSON.stringify({ tid: item.tid, bytes: item.writtenBytes }));
+    void this.sendFrame(F_PROG, item.fileId, payload).catch(() => {});
+  }
+
+  async pauseTransfer(item, { fromRemote = false } = {}) {
+    if (!item || item.kind !== "file") return;
+    if (item.dir === "out") {
+      if (item.state !== "sending") return;
+      item.state = "paused";
+      item.manualPause = true;
+      item.autoResume = false;
+      item.pauseReason = fromRemote ? "Paused by peer" : "";
+      item.slab = null;
+      item.prefetch = null;
+      const idx = this.activeOutgoing.indexOf(item);
+      if (idx >= 0) this.activeOutgoing.splice(idx, 1);
+      updateTransferItem(item);
+      if (!fromRemote && !this.closed) {
+        void this.sendFrame(F_PAUSE, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid }))).catch(() => {});
+      }
+      return;
+    }
+    if (item.state !== "receiving") return;
+    item.state = "paused";
+    item.manualPause = true;
+    item.autoResume = false;
+    item.pauseReason = fromRemote ? "Paused by peer" : "";
+    if (!fromRemote && !this.closed) {
+      void this.sendFrame(F_PAUSE, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid }))).catch(() => {});
+    }
+    if (item.writable) {
+      this.flushWriteBatch(item);
+      item.flushPromise = item.writeChain.finally(() => {
+        item.transferred = item.writtenBytes;
+        item.stagedBytes = item.writtenBytes;
+        updateTransferItem(item);
+      });
+      await item.flushPromise.catch(() => {});
+    } else {
+      item.transferred = item.writtenBytes;
+      item.stagedBytes = item.writtenBytes;
+    }
+    updateTransferItem(item);
+  }
+
+  async resumeTransfer(item) {
+    if (this.closed || !item || item.kind !== "file" || item.state !== "paused") return;
+    if (item.dir === "out") {
+      if (!item.file) return;
+      item.manualPause = false;
+      item.autoResume = true;
+      item.pauseReason = "";
+      this.outgoing.set(item.fileId, item);
+      // Ask receiver for its exact flushed byte offset before restarting stream.
+      void this.sendFrame(F_RESUME, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, offset: -1 }))).catch(() => {});
+      updateTransferItem(item);
+      return;
+    }
+    // Receiver side: ensure previous writes are flushed and seek to exact offset.
+    if (item.flushPromise) {
+      await item.flushPromise.catch(() => {});
+      if (this.closed) return;
+    }
+    if (item.writtenBytes >= item.size && item.size >= 0 && (item.writable || item.opfsHandle || item.chunks?.length)) {
+      item.transferred = item.writtenBytes;
+      item.state = "finishing";
+      void this.finishIncomingFile(item);
+      return;
+    }
+    const offset = item.writtenBytes || 0;
+    try {
+      if (item.writable && !item.writeAborted) {
+        if (typeof item.writable.seek === "function") await item.writable.seek(offset);
+      } else if (item.opfsHandle) {
+        item.writable = await item.opfsHandle.createWritable({ keepExistingData: true });
+        if (typeof item.writable.seek === "function") await item.writable.seek(offset);
+      } else if (item.saveHandle) {
+        item.writable = await item.saveHandle.createWritable({ keepExistingData: true });
+        if (typeof item.writable.seek === "function") await item.writable.seek(offset);
+      } else {
+        truncateMemoryChunks(item, offset);
+      }
+    } catch (err) {
+      await this.failIncomingFile(item, err?.message || String(err));
+      return;
+    }
+    item.writeAborted = false;
+    item.writeError = null;
+    item.writeBatch = [];
+    item.writeBatchLen = 0;
+    item.stagedBytes = offset;
+    item.transferred = offset;
+    item.manualPause = false;
+    item.autoResume = true;
+    item.pauseReason = "";
+    item.startedAt = performance.now();
+    item.meter = new RateMeter();
+    item.meter.sample(offset);
+    item.state = "receiving";
+    this.incoming.set(item.fileId, item);
+    updateTransferItem(item);
+    try {
+      await this.sendFrame(F_RESUME, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, offset })));
+    } catch (err) {
+      item.state = "paused";
+      item.pauseReason = "Connection lost";
+      updateTransferItem(item);
+    }
+  }
+
+  async cancelTransfer(item) {
+    if (!item || item.kind !== "file") return;
+    if (item.dir === "out") {
+      item.sendDone = true;
+      item.slab = null;
+      item.prefetch = null;
+      item.state = "error";
+      item.error = "Cancelled";
+      const idx = this.activeOutgoing.indexOf(item);
+      if (idx >= 0) this.activeOutgoing.splice(idx, 1);
+      this.outgoing.delete(item.fileId);
+      updateTransferItem(item);
+      if (!this.closed) {
+        void this.sendFrame(F_CANCEL, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, error: "Cancelled by sender" }))).catch(() => {});
+      }
+      return;
+    }
+    item.writeAborted = true;
+    item.state = "error";
+    item.error = "Cancelled";
+    if (item.writeChain) await item.writeChain.catch(() => {});
+    cleanupItemStorage(item);
+    this.incoming.delete(item.fileId);
+    updateTransferItem(item);
+    if (!this.closed) {
+      void this.sendFrame(F_CANCEL, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, error: "Cancelled by peer" }))).catch(() => {});
     }
   }
 
@@ -1447,11 +1846,23 @@ class PairedSession {
       let meta;
       try { meta = JSON.parse(decoder.decode(payload)); } catch { return; }
       if (!meta || typeof meta.name !== "string" || !Number.isSafeInteger(meta.size) || meta.size < 0) return;
+      const tid = typeof meta.tid === "string" && meta.tid ? meta.tid : makeTransferId();
+      const existing = this.findIncomingByTid(tid);
+      if (existing) {
+        if (existing.state === "waiting" || existing.state === "paused") {
+          if (existing.fileId !== fileId) this.incoming.delete(existing.fileId);
+          existing.fileId = fileId;
+          this.incoming.set(fileId, existing);
+          updateTransferItem(existing);
+        }
+        return;
+      }
       const ts = typeof meta.ts === "number" && Number.isFinite(meta.ts) ? meta.ts : Date.now();
       const item = {
         kind: "file",
         dir: "in",
         fileId,
+        tid,
         name: cleanFilename(meta.name),
         size: meta.size,
         type: typeof meta.type === "string" ? meta.type : "application/octet-stream",
@@ -1460,14 +1871,27 @@ class PairedSession {
         ts,
         state: "waiting",
         transferred: 0,
+        writtenBytes: 0,
+        stagedBytes: 0,
         rate: 0,
         elapsedMs: 0,
         error: null,
-        memory: false,
+        pauseReason: "",
+        manualPause: false,
+        autoResume: true,
+        storage: null,
+        saveHandle: null,
+        opfsName: null,
+        opfsHandle: null,
         writable: null,
+        writeAborted: false,
         writeChain: Promise.resolve(),
+        flushPromise: null,
+        writeBatch: [],
+        writeBatchLen: 0,
         pendingWriteBytes: 0,
         writeError: null,
+        lastProgAt: 0,
         chunks: [],
         meter: null,
         startedAt: 0,
@@ -1480,21 +1904,107 @@ class PairedSession {
     }
 
     if (type === F_ACCEPT) {
-      const item = this.outgoing.get(fileId);
-      if (!item || item.state !== "waiting") return;
+      let info = null;
+      if (payload.length) {
+        try { info = JSON.parse(decoder.decode(payload)); } catch {}
+      }
+      const item = this.findOutgoingByTid(info?.tid, fileId);
+      if (!item || (item.state !== "waiting" && item.state !== "paused")) return;
+      const offset = Number.isSafeInteger(info?.offset) && info.offset >= 0 && info.offset <= item.size ? info.offset : 0;
+      if (item.fileId !== fileId) this.outgoing.delete(item.fileId);
+      item.fileId = fileId;
+      this.outgoing.set(fileId, item);
       item.state = "sending";
+      item.manualPause = false;
+      item.autoResume = true;
+      item.pauseReason = "";
       item.startedAt = performance.now();
       item.meter = new RateMeter();
-      item.sendOff = 0;
+      item.meter.sample(offset);
+      item.sendOff = offset;
+      item.transferred = offset;
+      item.ackBytes = offset;
       item.sendDone = false;
       item.prefetch = null;
       item.prefetchOff = -1;
       item.slab = null;
       item.slabOff = -1;
       updateTransferItem(item);
-      this.activeOutgoing.push(item);
+      if (!this.activeOutgoing.includes(item)) this.activeOutgoing.push(item);
       this.startPrefetch(item);
       this.schedulePump();
+      return;
+    }
+
+    if (type === F_RESUME) {
+      let info = null;
+      try { info = JSON.parse(decoder.decode(payload)); } catch { return; }
+      const tid = typeof info?.tid === "string" ? info.tid : null;
+      const offset = info?.offset;
+      if (offset === -1) {
+        // Sender is ready to resume — reply with receiver's exact flushed offset.
+        const inc = this.findIncomingByTid(tid, fileId);
+        if (!inc) return;
+        if (inc.state === "paused") {
+          inc.autoResume = true;
+          inc.manualPause = false;
+          void this.resumeTransfer(inc);
+        } else if (inc.state === "receiving") {
+          void this.sendFrame(F_RESUME, inc.fileId, encoder.encode(JSON.stringify({ tid: inc.tid, offset: inc.writtenBytes }))).catch(() => {});
+        }
+        return;
+      }
+      const item = this.findOutgoingByTid(tid, fileId);
+      if (!item || !item.file || !Number.isSafeInteger(offset) || offset < 0 || offset > item.size) return;
+      if (item.fileId !== fileId) this.outgoing.delete(item.fileId);
+      item.fileId = fileId;
+      this.outgoing.set(fileId, item);
+      item.state = "sending";
+      item.manualPause = false;
+      item.autoResume = true;
+      item.pauseReason = "";
+      item.startedAt = performance.now();
+      item.meter = new RateMeter();
+      item.meter.sample(offset);
+      item.sendOff = offset;
+      item.transferred = offset;
+      item.ackBytes = offset;
+      item.sendDone = false;
+      item.prefetch = null;
+      item.prefetchOff = -1;
+      item.slab = null;
+      item.slabOff = -1;
+      updateTransferItem(item);
+      if (!this.activeOutgoing.includes(item)) this.activeOutgoing.push(item);
+      this.startPrefetch(item);
+      this.schedulePump();
+      return;
+    }
+
+    if (type === F_PAUSE) {
+      let info = null;
+      try { info = JSON.parse(decoder.decode(payload)); } catch {}
+      const tid = typeof info?.tid === "string" ? info.tid : null;
+      const outItem = this.findOutgoingByTid(tid, fileId);
+      if (outItem && outItem.state === "sending") {
+        await this.pauseTransfer(outItem, { fromRemote: true });
+        return;
+      }
+      const inItem = this.findIncomingByTid(tid, fileId);
+      if (inItem && inItem.state === "receiving") {
+        await this.pauseTransfer(inItem, { fromRemote: true });
+      }
+      return;
+    }
+
+    if (type === F_PROG) {
+      let info = null;
+      try { info = JSON.parse(decoder.decode(payload)); } catch { return; }
+      const item = this.findOutgoingByTid(info?.tid, fileId);
+      if (!item || item.state !== "sending") return;
+      if (Number.isSafeInteger(info?.bytes) && info.bytes >= 0 && info.bytes <= item.size) {
+        item.ackBytes = Math.max(item.ackBytes || 0, info.bytes);
+      }
       return;
     }
 
@@ -1515,6 +2025,7 @@ class PairedSession {
         return;
       }
       try {
+        const n = payload.length;
         if (item.writable) {
           if (item.pendingWriteBytes >= MAX_INCOMING_PENDING_WRITE) {
             await item.writeChain;
@@ -1524,31 +2035,28 @@ class PairedSession {
             }
             if (item.state !== "receiving" || !item.writable) return;
           }
-          const n = payload.length;
-          item.pendingWriteBytes += n;
-          item.writeChain = item.writeChain
-            .then(() => {
-              if (!item.writable || (item.state !== "receiving" && item.state !== "finishing")) return;
-              return item.writable.write(payload);
-            })
-            .catch((err) => {
-              if (!item.writeError) item.writeError = err?.message || String(err);
-            })
-            .finally(() => {
-              item.pendingWriteBytes = Math.max(0, item.pendingWriteBytes - n);
-            });
+          // Copy only when payload is a tiny view into a much larger backing buffer.
+          const view = payload.buffer.byteLength > payload.byteLength * 2 ? payload.slice() : payload;
+          item.writeBatch.push(view);
+          item.writeBatchLen += n;
+          item.stagedBytes += n;
+          if (item.writeBatchLen >= WRITE_BATCH_BYTES || item.stagedBytes >= item.size) {
+            this.flushWriteBatch(item);
+          }
         } else {
-          // Copy only if payload is a small view inside a much larger backing buffer.
           item.chunks.push(payload.buffer.byteLength > payload.byteLength * 2 ? payload.slice() : payload);
+          item.writtenBytes += n;
+          item.stagedBytes += n;
         }
-        item.transferred += payload.length;
+        item.transferred = item.stagedBytes;
         item.rate = item.meter.sample(item.transferred);
         const now = performance.now();
         if (now - item.lastUi > 80 || item.transferred >= item.size) {
           item.lastUi = now;
           updateTransferItem(item);
         }
-        if (item.transferred >= item.size) {
+        this.reportProgress(item, item.stagedBytes >= item.size);
+        if (item.stagedBytes >= item.size) {
           item.state = "finishing";
           void this.finishIncomingFile(item);
         }
@@ -1566,12 +2074,14 @@ class PairedSession {
       if (info?.ok && info.bytes === item.size) {
         item.state = "done";
         item.transferred = item.size;
+        item.ackBytes = item.size;
         item.elapsedMs = item.startedAt ? performance.now() - item.startedAt : 0;
       } else {
         item.state = "error";
         item.error = info?.error || "Peer failed to save file";
       }
       item.sendDone = true;
+      item.slab = null;
       item.prefetch = null;
       updateTransferItem(item);
       this.outgoing.delete(fileId);
@@ -1579,20 +2089,32 @@ class PairedSession {
     }
 
     if (type === F_CANCEL) {
-      const item = this.incoming.get(fileId);
-      if (!item) return;
       let info = null;
       try { info = JSON.parse(decoder.decode(payload)); } catch {}
-      item.state = "error";
-      if (item.writeChain) await item.writeChain.catch(() => {});
-      if (item.writable) {
-        await item.writable.abort().catch(() => {});
-        item.writable = null;
+      const tid = typeof info?.tid === "string" ? info.tid : null;
+      const inItem = this.findIncomingByTid(tid, fileId);
+      if (inItem) {
+        inItem.writeAborted = true;
+        inItem.state = "error";
+        if (inItem.writeChain) await inItem.writeChain.catch(() => {});
+        cleanupItemStorage(inItem);
+        inItem.error = info?.error || "Cancelled by sender";
+        updateTransferItem(inItem);
+        this.incoming.delete(inItem.fileId);
+        return;
       }
-      item.chunks = [];
-      item.error = info?.error || "Cancelled by sender";
-      updateTransferItem(item);
-      this.incoming.delete(fileId);
+      const outItem = this.findOutgoingByTid(tid, fileId);
+      if (outItem) {
+        outItem.sendDone = true;
+        outItem.slab = null;
+        outItem.prefetch = null;
+        const idx = this.activeOutgoing.indexOf(outItem);
+        if (idx >= 0) this.activeOutgoing.splice(idx, 1);
+        outItem.state = "error";
+        outItem.error = info?.error || "Cancelled by peer";
+        updateTransferItem(outItem);
+        this.outgoing.delete(outItem.fileId);
+      }
     }
   }
 
@@ -1624,12 +2146,14 @@ class PairedSession {
   async offerFile(file) {
     if (this.closed) return;
     const fileId = nextFileId++;
+    const tid = makeTransferId();
     const ts = Date.now();
     const previewUrl = isImageType(file.type, file.name) ? URL.createObjectURL(file) : null;
     const item = {
       kind: "file",
       dir: "out",
       fileId,
+      tid,
       file,
       name: file.name || "file",
       size: file.size,
@@ -1639,9 +2163,13 @@ class PairedSession {
       ts,
       state: "waiting",
       transferred: 0,
+      ackBytes: 0,
       rate: 0,
       elapsedMs: 0,
       error: null,
+      pauseReason: "",
+      manualPause: false,
+      autoResume: true,
       startedAt: 0,
       lastUi: 0,
       refs: null,
@@ -1651,7 +2179,8 @@ class PairedSession {
     try {
       const thumb = await generateThumbnail(file);
       if (this.closed) return;
-      const meta = { name: item.name, size: item.size, type: item.type, ts };
+      item.thumb = thumb || null;
+      const meta = { name: item.name, size: item.size, type: item.type, ts, tid };
       if (thumb) meta.thumb = thumb;
       await this.sendFrame(F_OFFER, fileId, encoder.encode(JSON.stringify(meta)));
     } catch (err) {
@@ -1663,12 +2192,13 @@ class PairedSession {
   }
 
   async finishIncomingFile(item) {
-    if (item.transferred !== item.size) {
-      await this.failIncomingFile(item, `Received ${item.transferred} of ${item.size} bytes`);
+    if (item.stagedBytes !== item.size) {
+      await this.failIncomingFile(item, `Received ${item.stagedBytes} of ${item.size} bytes`);
       return;
     }
     try {
       if (item.writable) {
+        this.flushWriteBatch(item);
         if (item.writeChain) await item.writeChain;
         if (item.writeError) {
           await this.failIncomingFile(item, item.writeError);
@@ -1677,6 +2207,20 @@ class PairedSession {
         if (item.state !== "finishing" || !item.writable) return;
         await item.writable.close();
         item.writable = null;
+        item.transferred = item.writtenBytes;
+        if (item.storage === "opfs" && item.opfsHandle) {
+          const file = await item.opfsHandle.getFile();
+          if (isImageType(item.type, item.name)) {
+            item.previewUrl = URL.createObjectURL(file);
+            refreshThumb(item);
+          }
+          triggerDownload(file, item.name);
+          const partName = item.opfsName;
+          item.opfsName = null;
+          item.opfsHandle = null;
+          if (partName) setTimeout(() => { void opfsRemovePart(partName); }, 60_000);
+        }
+        item.saveHandle = null;
       } else {
         const blob = new Blob(item.chunks, { type: item.type });
         item.chunks = [];
@@ -1701,13 +2245,10 @@ class PairedSession {
   }
 
   async failIncomingFile(item, message) {
+    item.writeAborted = true;
     item.state = "error";
     if (item.writeChain) await item.writeChain.catch(() => {});
-    if (item.writable) {
-      await item.writable.abort().catch(() => {});
-      item.writable = null;
-    }
-    item.chunks = [];
+    cleanupItemStorage(item);
     item.error = message;
     updateTransferItem(item);
     this.incoming.delete(item.fileId);
@@ -1746,21 +2287,37 @@ class PairedSession {
       }
     }
     this.unackedTexts.clear();
+    // Preserve partial transfers so reconnecting resumes seamlessly from exact flushed byte offset.
     for (const item of this.outgoing.values()) {
+      item.slab = null;
       item.prefetch = null;
-      if (item.state === "waiting" || item.state === "sending") {
-        item.state = "error";
-        item.error = "Disconnected";
+      if (item.state === "sending") {
+        item.state = "paused";
+        item.autoResume = !item.manualPause;
+        item.pauseReason = "Waiting for reconnect";
+        item.transferred = Math.min(item.transferred, item.ackBytes || item.transferred);
         updateTransferItem(item);
       }
     }
     for (const item of this.incoming.values()) {
-      if (item.writable) void item.writable.abort().catch(() => {});
-      item.writable = null;
-      item.chunks = [];
-      if (item.state === "waiting" || item.state === "receiving" || item.state === "choosing" || item.state === "finishing") {
-        item.state = "error";
-        item.error = "Disconnected";
+      if (item.state === "receiving" || item.state === "finishing") {
+        item.state = "paused";
+        item.autoResume = !item.manualPause;
+        item.pauseReason = "Waiting for reconnect";
+        if (item.writable) {
+          this.flushWriteBatch(item);
+          item.flushPromise = item.writeChain.finally(() => {
+            item.transferred = item.writtenBytes;
+            item.stagedBytes = item.writtenBytes;
+            updateTransferItem(item);
+          });
+        } else {
+          item.transferred = item.writtenBytes;
+          item.stagedBytes = item.writtenBytes;
+        }
+        updateTransferItem(item);
+      } else if (item.state === "choosing") {
+        item.state = "waiting";
         updateTransferItem(item);
       }
     }
@@ -1788,29 +2345,61 @@ async function acceptIncomingFile(item) {
   updateTransferItem(item);
 
   let writable = null;
+  let saveHandle = null;
+  let opfsName = null;
+  let opfsHandle = null;
+  let storage = "memory";
+
   if (typeof globalThis.showSaveFilePicker === "function") {
     try {
-      const handle = await globalThis.showSaveFilePicker({ suggestedName: item.name });
-      writable = await handle.createWritable();
+      saveHandle = await globalThis.showSaveFilePicker({ suggestedName: item.name });
+      writable = await saveHandle.createWritable();
+      storage = "picker";
     } catch (err) {
       if (err?.name === "AbortError") {
         item.state = "waiting";
         updateTransferItem(item);
         return;
       }
+      saveHandle = null;
       writable = null;
+    }
+  }
+  // Fallback to Origin Private File System on Android/Firefox/Safari so huge files stay off RAM.
+  if (!writable && item.size > 0) {
+    const part = await opfsCreatePart(item.tid || makeTransferId());
+    if (part) {
+      opfsName = part.name;
+      opfsHandle = part.handle;
+      writable = part.writable;
+      storage = "opfs";
     }
   }
   if (!session || session.closed || item.state !== "choosing") {
     if (writable) await writable.abort().catch(() => {});
+    if (opfsName) void opfsRemovePart(opfsName);
     return;
   }
 
+  item.storage = storage;
+  item.saveHandle = saveHandle;
+  item.opfsName = opfsName;
+  item.opfsHandle = opfsHandle;
   item.writable = writable;
+  item.writeAborted = false;
   item.writeChain = Promise.resolve();
+  item.flushPromise = null;
+  item.writeBatch = [];
+  item.writeBatchLen = 0;
   item.pendingWriteBytes = 0;
   item.writeError = null;
-  item.memory = !writable;
+  item.writtenBytes = 0;
+  item.stagedBytes = 0;
+  item.transferred = 0;
+  item.manualPause = false;
+  item.autoResume = true;
+  item.pauseReason = "";
+  item.lastProgAt = 0;
   item.chunks = [];
   item.startedAt = performance.now();
   item.meter = new RateMeter();
@@ -1818,8 +2407,9 @@ async function acceptIncomingFile(item) {
   updateTransferItem(item);
 
   try {
-    await session.sendFrame(F_ACCEPT, item.fileId);
+    await session.sendFrame(F_ACCEPT, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, offset: 0 })));
     if (item.size === 0) {
+      item.state = "finishing";
       await session.finishIncomingFile(item);
     }
   } catch (err) {
@@ -2579,10 +3169,14 @@ window.addEventListener("hashchange", () => {
 window.addEventListener("pagehide", () => {
   closing = true;
   stopScanner();
+  for (const t of timeline) {
+    if (t.kind === "file") cleanupItemStorage(t);
+  }
   if (session) session.destroy(null);
   try { runtime?.close(); } catch {}
 });
 
+void opfsSweepOrphans();
 const initialHash = applyHashAddress();
 if (initialHash) pendingAutoConnect = initialHash.address;
 syncView();

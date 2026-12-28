@@ -1473,6 +1473,10 @@ button.file-thumb:hover {
   display: none;
 }
 
+.file-item[data-state="paused"] .progress .bar {
+  background: var(--warn);
+}
+
 .file-item[data-state="error"] .progress .bar {
   background: var(--error);
 }
@@ -1487,6 +1491,10 @@ button.file-thumb:hover {
 
 .file-item[data-state="done"] .file-status {
   color: var(--ok);
+}
+
+.file-item[data-state="paused"] .file-status {
+  color: var(--warn);
 }
 
 .file-item[data-state="error"] .file-status {
