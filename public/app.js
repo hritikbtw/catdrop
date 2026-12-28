@@ -1,4 +1,4 @@
-import { createTailcat } from "./dist/index.js";
+import { createJsEngine, isJsAddress } from "./js-engine.js";
 
 const DERP_MAP_URL = new URL("./derpmap.json", location.href).href;
 const derpMapPromise = fetch(DERP_MAP_URL)
@@ -27,6 +27,10 @@ const ui = {
   alertClose: $("alert-close"),
   engineNotice: $("engine-notice"),
   engineNoticeText: $("engine-notice-text"),
+  engineJsBtn: $("engine-js"),
+  engineWasmBtn: $("engine-wasm"),
+  engineDesc: $("engine-desc"),
+  engineFootnote: $("engine-footnote"),
   addressArea: $("address-area"),
   listenAddr: $("listen-addr"),
   copyAddr: $("copy-addr"),
@@ -63,6 +67,8 @@ let runtime = null;
 let listener = null;
 let fatalError = null;
 let closing = false;
+let engineMode = "js";
+let bootSeq = 0;
 let webRTCEnabled = ui.webrtcToggle.checked;
 let sending = false;
 let incomingSeq = 0;
@@ -273,7 +279,7 @@ function renderTransport() {
     setPath("error", "Stopped", fatalError);
     ui.detailTransport.textContent = "Stopped after error";
   } else if (!runtime) {
-    setPath("loading", "Starting…", "Loading WASM");
+    setPath("loading", "Connecting…", engineMode === "wasm" ? "Loading WASM" : "Connecting relay");
     ui.detailTransport.textContent = "Loading…";
   } else {
     const peers = Array.from(activePeers.values());
@@ -595,25 +601,41 @@ async function sendOne(item, address) {
   }
 }
 
+function detectAddressEngine(address) {
+  if (isJsAddress(address)) return "js";
+  if (address.startsWith("tc")) return "wasm";
+  return null;
+}
+
 async function sendAll() {
-  if (sending || !runtime) return;
+  if (sending) return;
   clearAlert();
   const address = normalizeAddress(ui.sendAddr.value);
   if (!address) {
-    showAlert("Enter the receiver's tailcat address first.");
+    showAlert("Enter the recipient's address first.");
     return;
   }
   ui.sendAddr.value = address;
+  const targetEngine = detectAddressEngine(address);
+  if (!targetEngine) {
+    showAlert("That doesn't look like a valid CatDrop or tailcat address.");
+    return;
+  }
+
   sending = true;
   ui.sendAddr.disabled = true;
   updateSendButton();
   renderOutgoing();
 
   try {
+    if (targetEngine !== engineMode || !runtime) {
+      await switchEngine(targetEngine);
+    }
+    if (!runtime) throw new Error("Transport engine failed to start.");
     try {
       await runtime.describeAddress(address);
     } catch {
-      throw new Error("That doesn't look like a valid tailcat address.");
+      throw new Error("That doesn't look like a valid address for this engine.");
     }
 
     for (const item of outgoingItems) {
@@ -1037,12 +1059,26 @@ function renderAddressDetails(desc, map) {
   ui.detailRegion.textContent = regionText || "unknown";
 }
 
-function handleRuntimeError(error) {
-  if (closing) return;
+function updateEngineUI() {
+  const isWasm = engineMode === "wasm";
+  ui.engineJsBtn.setAttribute("aria-pressed", String(!isWasm));
+  ui.engineWasmBtn.setAttribute("aria-pressed", String(isWasm));
+  ui.engineJsBtn.disabled = sending;
+  ui.engineWasmBtn.disabled = sending;
+  ui.engineDesc.textContent = isWasm
+    ? "Full WireGuard + tailcat CLI interop (~6.1 MB WASM)"
+    : "Pure JS · WebRTC + DERP relay (no WASM download)";
+  ui.engineFootnote.textContent = isWasm
+    ? "Alpha — experimental tailcat-wasm WebRTC transport, not security-reviewed. Do not send sensitive data."
+    : "Pure JS · WebRTC DTLS + NaCl over public tailcat.dev DERP relays. Ephemeral, no backend.";
+}
+
+function handleRuntimeError(error, seq = bootSeq) {
+  if (closing || seq !== bootSeq) return;
   const message = error?.message || String(error);
   fatalError = message;
   runtime = null;
-  showAlert(`The secure tunnel engine stopped: ${message}. Reload the page to try again.`);
+  showAlert(`The transport engine stopped: ${message}.`);
   ui.engineNotice.hidden = false;
   ui.engineNoticeText.textContent = `Engine stopped: ${message}`;
   ui.engineNotice.querySelector(".spinner")?.remove();
@@ -1050,31 +1086,84 @@ function handleRuntimeError(error) {
   updateSendButton();
 }
 
-async function boot() {
+function ensureNoticeSpinner() {
+  if (!ui.engineNotice.querySelector(".spinner")) {
+    const spinner = document.createElement("span");
+    spinner.className = "spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    ui.engineNotice.prepend(spinner);
+  }
+}
+
+async function boot(mode = engineMode) {
+  const seq = ++bootSeq;
+  engineMode = mode;
+  fatalError = null;
+  listener = null;
+  activePeers.clear();
+  updateEngineUI();
+
   if (!globalThis.isSecureContext || !globalThis.crypto?.subtle) {
-    handleRuntimeError(new Error("Open this page over HTTPS or localhost"));
+    handleRuntimeError(new Error("Open this page over HTTPS or localhost"), seq);
     return;
   }
+
+  ui.addressArea.hidden = true;
+  ui.qrCode.replaceChildren();
+  ui.detailRegion.textContent = "-";
+  ui.detailNode.textContent = "-";
+  ui.engineNotice.hidden = false;
+  ensureNoticeSpinner();
+  ui.engineNoticeText.textContent = mode === "wasm"
+    ? "Loading tailcat WASM (~6 MB)…"
+    : "Connecting to DERP relay…";
+
   webRTCEnabled = ui.webrtcToggle.checked;
   ui.webrtcNote.textContent = webRTCEnabled
     ? "Uses STUN inside the encrypted tunnel, with DERP fallback."
     : "Disabled. All traffic relays through DERP.";
   renderTransport();
+  updateSendButton();
 
+  let instance = null;
   try {
-    runtime = await createTailcat({
-      webRTC: {},
-      onConnection: (conn) => { void handleIncoming(conn); },
+    const callbacks = {
+      onConnection: (conn) => {
+        if (seq !== bootSeq) { void conn.close().catch(() => {}); return; }
+        void handleIncoming(conn);
+      },
       onTransportChange: (peers) => {
+        if (seq !== bootSeq) return;
         activePeers.clear();
         for (const peer of peers) activePeers.set(peer.peerNodeKey, peer);
         renderTransport();
       },
-      onError: handleRuntimeError,
-    });
+      onError: (err) => handleRuntimeError(err, seq),
+    };
+
+    if (mode === "wasm") {
+      const { createTailcat } = await import("./dist/index.js");
+      if (seq !== bootSeq) return;
+      instance = await createTailcat({ webRTC: {}, ...callbacks });
+    } else {
+      instance = await createJsEngine(callbacks);
+    }
+
+    if (seq !== bootSeq) {
+      try { instance.close(); } catch {}
+      return;
+    }
+
+    runtime = instance;
     runtime.setWebRTCEnabled(webRTCEnabled);
 
-    listener = await runtime.listenWithIdentity(DERP_MAP_URL);
+    const nextListener = await runtime.listenWithIdentity(DERP_MAP_URL);
+    if (seq !== bootSeq) {
+      try { runtime.close(); } catch {}
+      return;
+    }
+
+    listener = nextListener;
     ui.listenAddr.textContent = listener.address;
     ui.addressArea.hidden = false;
     renderQrCode();
@@ -1084,17 +1173,33 @@ async function boot() {
     updateSendButton();
 
     runtime.describeAddress(listener.address)
-      .then(async (desc) => renderAddressDetails(desc, await derpMapPromise))
+      .then(async (desc) => {
+        if (seq !== bootSeq) return;
+        renderAddressDetails(desc, await derpMapPromise);
+      })
       .catch(() => {});
   } catch (error) {
-    const failed = runtime;
-    runtime = null;
-    handleRuntimeError(error);
-    if (failed) {
-      closing = true;
-      try { failed.close(); } catch {}
+    if (seq !== bootSeq) return;
+    if (instance) {
+      try { instance.close(); } catch {}
     }
+    runtime = null;
+    handleRuntimeError(error, seq);
   }
+}
+
+async function switchEngine(mode) {
+  if (mode !== "js" && mode !== "wasm") return;
+  if (mode === engineMode && runtime && !fatalError) return;
+  clearAlert();
+  const prev = runtime;
+  runtime = null;
+  listener = null;
+  bootSeq += 1;
+  if (prev) {
+    try { prev.close(); } catch {}
+  }
+  await boot(mode);
 }
 
 /* ---------- Events ---------- */
@@ -1369,19 +1474,22 @@ async function acceptScannedValue(rawValue, state) {
   const now = performance.now();
   if (rawValue === rejectedScanText && now - rejectedScanAt < 2500) return;
   const address = normalizeAddress(rawValue);
-  if (!address.startsWith("tc")) {
+  const targetEngine = detectAddressEngine(address);
+  if (!targetEngine) {
     rejectedScanText = rawValue;
     rejectedScanAt = now;
-    ui.scanStatus.textContent = "That QR code is not a CatDrop address. Keep scanning...";
+    ui.scanStatus.textContent = "That QR code is not a CatDrop address. Keep scanning…";
     return;
   }
-  try {
-    if (runtime) await runtime.describeAddress(address);
-  } catch {
-    rejectedScanText = rawValue;
-    rejectedScanAt = now;
-    ui.scanStatus.textContent = "That QR code is not a valid tailcat address. Keep scanning...";
-    return;
+  if (targetEngine === engineMode && runtime) {
+    try {
+      await runtime.describeAddress(address);
+    } catch {
+      rejectedScanText = rawValue;
+      rejectedScanAt = now;
+      ui.scanStatus.textContent = "That QR code is not a valid address. Keep scanning…";
+      return;
+    }
   }
   if (scanner !== state) return;
   ui.sendAddr.value = address;
@@ -1389,6 +1497,9 @@ async function acceptScannedValue(rawValue, state) {
   stopScanner();
   if (ui.scanDialog.open) ui.scanDialog.close();
   clearAlert();
+  if (targetEngine !== engineMode && !sending) {
+    void switchEngine(targetEngine);
+  }
   ui.sendAddr.focus();
 }
 
@@ -1422,19 +1533,26 @@ function applyHashAddress() {
   const raw = location.hash.slice(1);
   if (!raw) {
     ui.workspace.classList.remove("has-invite");
-    return;
+    return null;
   }
   const address = normalizeAddress(raw);
-  if (!address.startsWith("tc")) {
+  const targetEngine = detectAddressEngine(address);
+  if (!targetEngine) {
     ui.workspace.classList.remove("has-invite");
-    return;
+    return null;
   }
   ui.sendAddr.value = address;
   ui.workspace.classList.add("has-invite");
   updateSendButton();
+  return targetEngine;
 }
 
-window.addEventListener("hashchange", applyHashAddress);
+window.addEventListener("hashchange", () => {
+  const targetEngine = applyHashAddress();
+  if (targetEngine && targetEngine !== engineMode && !sending) {
+    void switchEngine(targetEngine);
+  }
+});
 
 ui.sendAddr.addEventListener("input", updateSendButton);
 ui.sendAddr.addEventListener("keydown", (event) => {
@@ -1483,6 +1601,13 @@ window.addEventListener("drop", (event) => {
 
 ui.sendBtn.addEventListener("click", () => { void sendAll(); });
 
+ui.engineJsBtn.addEventListener("click", () => {
+  if (!sending) void switchEngine("js");
+});
+ui.engineWasmBtn.addEventListener("click", () => {
+  if (!sending) void switchEngine("wasm");
+});
+
 ui.webrtcToggle.addEventListener("change", () => {
   webRTCEnabled = ui.webrtcToggle.checked;
   ui.webrtcNote.textContent = webRTCEnabled
@@ -1498,20 +1623,22 @@ window.addEventListener("pagehide", () => {
   try { runtime?.close(); } catch {}
 });
 
-applyHashAddress();
+const initialHashEngine = applyHashAddress();
 updateSendButton();
 renderTransport();
-void boot();
+void boot(initialHashEngine || "js");
 
 // Read-only hook for local debugging and automated tests.
 window.__catdrop = {
   incomingItems,
   outgoingItems,
+  get engineMode() { return engineMode; },
   get runtime() { return runtime; },
   get listener() { return listener; },
   get activePeers() { return activePeers; },
   get webRTCEnabled() { return webRTCEnabled; },
   get inviteLink() { return inviteLink(); },
   get scannerActive() { return Boolean(scanner); },
+  switchEngine,
   normalizeAddress,
 };

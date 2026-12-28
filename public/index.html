@@ -87,7 +87,7 @@
 
         <label class="field-label" for="send-addr">Recipient address</label>
         <div class="input-group">
-          <input type="text" id="send-addr" class="input mono" placeholder="tc... or invite link" spellcheck="false" autocomplete="off" autocapitalize="off">
+          <input type="text" id="send-addr" class="input mono" placeholder="cd1..., tc..., or invite link" spellcheck="false" autocomplete="off" autocapitalize="off">
           <button type="button" class="input-btn" id="scan-btn" title="Scan QR code" aria-label="Scan QR code">
             <svg class="btn-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5.5V4a1.5 1.5 0 0 1 1.5-1.5h1.5M10.5 2.5H12A1.5 1.5 0 0 1 13.5 4v1.5M13.5 10.5V12a1.5 1.5 0 0 1-1.5 1.5h-1.5M5.5 13.5H4A1.5 1.5 0 0 1 2.5 12v-1.5M2.5 8h11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
             <span>Scan</span>
@@ -129,6 +129,17 @@
         <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </summary>
       <div class="details-body">
+        <div class="toggle-row engine-row">
+          <span class="toggle-text">
+            <strong>Engine</strong>
+            <span class="toggle-desc" id="engine-desc">Pure JS · WebRTC + DERP relay (no WASM download)</span>
+          </span>
+          <div class="segmented" role="group" aria-label="Transport engine">
+            <button type="button" class="seg-btn" id="engine-js" data-engine="js" aria-pressed="true">Fast (JS)</button>
+            <button type="button" class="seg-btn" id="engine-wasm" data-engine="wasm" aria-pressed="false">Tailcat (WASM)</button>
+          </div>
+        </div>
+
         <label class="toggle-row" for="webrtc-toggle">
           <span class="toggle-text">
             <strong>Direct P2P (WebRTC)</strong>
@@ -154,7 +165,7 @@
     </details>
 
     <footer class="footer">
-      <span>Alpha — experimental WebRTC transport, not security-reviewed. Do not send sensitive data.</span>
+      <span id="engine-footnote">Pure JS · WebRTC DTLS + NaCl over public tailcat.dev DERP relays. Ephemeral, no backend.</span>
       <span class="footer-links">
         <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a>
         <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>
@@ -181,6 +192,7 @@
     </div>
   </dialog>
 
+  <script src="./vendor/tweetnacl.min.js"></script>
   <script src="./vendor/qrcode-generator.js"></script>
   <script src="./vendor/jsQR.js"></script>
   <script type="module" src="./app.js"></script>

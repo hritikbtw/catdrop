@@ -1,0 +1,1246 @@
+// Pure-JS browser-to-browser transport for CatDrop.
+// Uses Tailscale's public DERP WebSocket relays for E2E-encrypted signaling
+// and relay fallback, with native browser WebRTC DataChannels for direct P2P.
+
+const DERP_MAGIC = new Uint8Array([0x44, 0x45, 0x52, 0x50, 0xf0, 0x9f, 0x94, 0x91]);
+const FRAME_SERVER_KEY = 0x01;
+const FRAME_CLIENT_INFO = 0x02;
+const FRAME_SERVER_INFO = 0x03;
+const FRAME_SEND_PACKET = 0x04;
+const FRAME_RECV_PACKET = 0x05;
+const FRAME_KEEP_ALIVE = 0x06;
+const FRAME_NOTE_PREFERRED = 0x07;
+const FRAME_PEER_GONE = 0x08;
+const FRAME_PING = 0x12;
+const FRAME_PONG = 0x13;
+
+const PKT_CTRL = 0x01;
+const PKT_DATA = 0x02;
+
+const SID_LEN = 16;
+const DERP_CHUNK_SIZE = 16 * 1024;
+const DERP_WINDOW = 4;
+const DERP_RETRY_MS = 450;
+const DERP_MAX_RETRIES = 30;
+const DC_CHUNK_SIZE = 64 * 1024;
+const DC_BUFFERED_HIGH = 512 * 1024;
+const DC_BUFFERED_LOW = 256 * 1024;
+const INITIAL_CREDIT = 1024 * 1024;
+const REFILL_THRESHOLD = 512 * 1024;
+const WEBRTC_WAIT_MS = 4500;
+const DERP_CONNECT_TIMEOUT_MS = 10_000;
+const ADDR_PREFIX = "cd1";
+
+const DEFAULT_ICE_SERVERS = [{ urls: "stun:stun.l.google.com:19302" }];
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function getNacl() {
+  const nacl = globalThis.nacl;
+  if (!nacl?.box || !nacl?.secretbox || !nacl?.hash || !nacl?.randomBytes) {
+    throw new Error("Crypto library (tweetnacl) failed to load");
+  }
+  return nacl;
+}
+
+function concatBytes(...parts) {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function bytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function toBase64Url(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(str) {
+  if (typeof str !== "string" || !/^[A-Za-z0-9_-]+$/.test(str)) {
+    throw new Error("Invalid base64url encoding");
+  }
+  const pad = str.length % 4 === 0 ? "" : "=".repeat(4 - (str.length % 4));
+  const bin = atob(str.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function toHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+function encodeAddress(regionId, pubKey, psk) {
+  return `${ADDR_PREFIX}.${regionId}.${toBase64Url(pubKey)}.${toBase64Url(psk)}`;
+}
+
+export function isJsAddress(value) {
+  return typeof value === "string" && value.startsWith(`${ADDR_PREFIX}.`);
+}
+
+function parseAddress(raw) {
+  const parts = String(raw || "").trim().split(".");
+  if (parts.length !== 4 || parts[0] !== ADDR_PREFIX) {
+    throw new Error("Invalid CatDrop JS address");
+  }
+  const regionId = Number(parts[1]);
+  if (!Number.isInteger(regionId) || regionId <= 0) {
+    throw new Error("Invalid relay region in address");
+  }
+  const pubKey = fromBase64Url(parts[2]);
+  const psk = fromBase64Url(parts[3]);
+  if (pubKey.length !== 32 || psk.length !== 32) {
+    throw new Error("Invalid key length in address");
+  }
+  return { regionId, pubKey, psk, pubKeyHex: toHex(pubKey) };
+}
+
+function makeCounterNonce(counter) {
+  const nonce = new Uint8Array(24);
+  const view = new DataView(nonce.buffer);
+  const hi = Math.floor(counter / 0x100000000);
+  const lo = counter >>> 0;
+  view.setUint32(0, hi, false);
+  view.setUint32(4, lo, false);
+  return nonce;
+}
+
+function readCounter(nonce) {
+  const view = new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength);
+  return view.getUint32(0, false) * 0x100000000 + view.getUint32(4, false);
+}
+
+function deriveStreamKey(nacl, psk, fromPub, toPub, label) {
+  return nacl.hash(concatBytes(enc.encode(`catdrop-js-v1:${label}:`), psk, fromPub, toPub)).subarray(0, 32);
+}
+
+// Replay-safe symmetric box per (peer, direction) with monotonic 64-bit nonce.
+class PeerCipher {
+  constructor(sendKey, recvKey) {
+    this.nacl = getNacl();
+    this.sendKey = sendKey;
+    this.recvKey = recvKey;
+    this.sendCounter = 1;
+    this.maxRecv = 0;
+    this.seen = new Set();
+  }
+
+  seal(plaintext) {
+    const counter = this.sendCounter++;
+    const nonce = makeCounterNonce(counter);
+    const box = this.nacl.secretbox(plaintext, nonce, this.sendKey);
+    return concatBytes(nonce.subarray(0, 8), box);
+  }
+
+  open(ciphertext) {
+    if (!ciphertext || ciphertext.length < 8 + 16) return null;
+    const nonce = new Uint8Array(24);
+    nonce.set(ciphertext.subarray(0, 8), 0);
+    const counter = readCounter(nonce);
+    if (counter <= 0) return null;
+    if (this.seen.has(counter) || counter <= this.maxRecv - 2048) return null;
+    const plain = this.nacl.secretbox.open(ciphertext.subarray(8), nonce, this.recvKey);
+    if (!plain) return null;
+    this.seen.add(counter);
+    if (counter > this.maxRecv) {
+      this.maxRecv = counter;
+      if (this.seen.size > 4096) {
+        for (const c of this.seen) {
+          if (c <= this.maxRecv - 2048) this.seen.delete(c);
+        }
+      }
+    }
+    return plain;
+  }
+}
+
+function packDerpFrame(type, payload) {
+  const out = new Uint8Array(5 + payload.length);
+  out[0] = type;
+  new DataView(out.buffer).setUint32(1, payload.length, false);
+  out.set(payload, 5);
+  return out;
+}
+
+class DerpClient {
+  constructor(url, keyPair, { onPacket, onPeerGone, onClose } = {}) {
+    this.nacl = getNacl();
+    this.url = url;
+    this.keyPair = keyPair;
+    this.onPacket = onPacket;
+    this.onPeerGone = onPeerGone;
+    this.onClose = onClose;
+    this.ws = null;
+    this.closed = false;
+    this.ready = false;
+    this.buffer = new Uint8Array(0);
+    this.serverPub = null;
+  }
+
+  connect(timeoutMs = DERP_CONNECT_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.close();
+        reject(new Error(`DERP relay timed out (${this.url})`));
+      }, timeoutMs);
+
+      const fail = (err) => {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      };
+
+      let ws;
+      try {
+        ws = new WebSocket(this.url, ["derp"]);
+      } catch (err) {
+        fail(err);
+        return;
+      }
+      ws.binaryType = "arraybuffer";
+      this.ws = ws;
+
+      ws.onmessage = (event) => {
+        if (this.closed) return;
+        const chunk = new Uint8Array(event.data);
+        if (this.buffer.length === 0) {
+          this.buffer = chunk;
+        } else {
+          this.buffer = concatBytes(this.buffer, chunk);
+        }
+        try {
+          this.drain(() => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(this);
+          }, fail);
+        } catch (err) {
+          fail(err);
+          this.close();
+        }
+      };
+
+      ws.onerror = () => {
+        fail(new Error(`Could not connect to DERP relay (${this.url})`));
+      };
+
+      ws.onclose = () => {
+        const wasReady = this.ready;
+        this.ready = false;
+        if (!settled) fail(new Error(`DERP relay closed (${this.url})`));
+        if (!this.closed && wasReady) this.onClose?.();
+      };
+    });
+  }
+
+  drain(onReady, onError) {
+    while (this.buffer.length >= 5) {
+      const type = this.buffer[0];
+      const len = new DataView(this.buffer.buffer, this.buffer.byteOffset, 5).getUint32(1, false);
+      if (len > 1024 * 1024) throw new Error("Oversized DERP frame");
+      if (this.buffer.length < 5 + len) break;
+      const body = this.buffer.slice(5, 5 + len);
+      this.buffer = this.buffer.slice(5 + len);
+
+      if (type === FRAME_SERVER_KEY) {
+        if (body.length < 40 || !bytesEqual(body.subarray(0, 8), DERP_MAGIC)) {
+          onError(new Error("Invalid DERP server greeting"));
+          this.close();
+          return;
+        }
+        this.serverPub = body.slice(8, 40);
+        const info = enc.encode(JSON.stringify({ Version: 2 }));
+        const nonce = this.nacl.randomBytes(24);
+        const boxed = this.nacl.box(info, nonce, this.serverPub, this.keyPair.secretKey);
+        const payload = concatBytes(this.keyPair.publicKey, nonce, boxed);
+        this.ws.send(packDerpFrame(FRAME_CLIENT_INFO, payload));
+      } else if (type === FRAME_SERVER_INFO) {
+        if (body.length < 24 || !this.serverPub) {
+          onError(new Error("Invalid DERP server info"));
+          this.close();
+          return;
+        }
+        const nonce = body.subarray(0, 24);
+        const plain = this.nacl.box.open(body.subarray(24), nonce, this.serverPub, this.keyPair.secretKey);
+        if (!plain) {
+          onError(new Error("Failed to verify DERP server info"));
+          this.close();
+          return;
+        }
+        this.ws.send(packDerpFrame(FRAME_NOTE_PREFERRED, new Uint8Array([1])));
+        this.ready = true;
+        onReady();
+      } else if (type === FRAME_RECV_PACKET) {
+        if (body.length >= 32) {
+          this.onPacket?.(body.subarray(0, 32), body.subarray(32));
+        }
+      } else if (type === FRAME_PING) {
+        if (this.ws?.readyState === WebSocket.OPEN) {
+          this.ws.send(packDerpFrame(FRAME_PONG, body));
+        }
+      } else if (type === FRAME_PEER_GONE) {
+        if (body.length >= 32) {
+          this.onPeerGone?.(body.subarray(0, 32), body[32] ?? 0);
+        }
+      } else if (type === FRAME_KEEP_ALIVE) {
+        // No-op.
+      }
+    }
+  }
+
+  sendPacket(destPub, payload) {
+    if (!this.ready || this.closed || this.ws?.readyState !== WebSocket.OPEN) {
+      throw new Error("DERP relay is not connected");
+    }
+    this.ws.send(packDerpFrame(FRAME_SEND_PACKET, concatBytes(destPub, payload)));
+  }
+
+  close() {
+    this.closed = true;
+    this.ready = false;
+    try { this.ws?.close(); } catch {}
+    this.ws = null;
+  }
+}
+
+function encodeCtrl(sidBytes, obj) {
+  const json = enc.encode(JSON.stringify(obj));
+  const out = new Uint8Array(1 + SID_LEN + json.length);
+  out[0] = PKT_CTRL;
+  out.set(sidBytes, 1);
+  out.set(json, 1 + SID_LEN);
+  return out;
+}
+
+function encodeData(sidBytes, seq, chunk) {
+  const out = new Uint8Array(1 + SID_LEN + 4 + chunk.length);
+  out[0] = PKT_DATA;
+  out.set(sidBytes, 1);
+  new DataView(out.buffer).setUint32(1 + SID_LEN, seq, false);
+  out.set(chunk, 1 + SID_LEN + 4);
+  return out;
+}
+
+// Unified reliable byte stream over either WebRTC DataChannel or DERP relay,
+// with receiver-driven credit flow control so senders pause until accepted.
+class StreamConn {
+  constructor({ idBytes, peerNodeKey, onCtrl, onData, onClose }) {
+    this.idBytes = idBytes;
+    this.id = toHex(idBytes);
+    this.peerNodeKey = peerNodeKey;
+    this.sendCtrlRemote = onCtrl;
+    this.sendDataRemote = onData;
+    this.onClose = onClose;
+
+    this.dc = null;
+    this.pc = null;
+    this.usingDC = false;
+
+    this.recvQueue = [];
+    this.recvWaiters = [];
+    this.remoteFin = false;
+    this.closed = false;
+    this.localFin = false;
+    this.pendingCredit = 0;
+
+    this.sendCredit = INITIAL_CREDIT;
+    this.creditWaiters = [];
+    this.statsTimer = null;
+    this.failError = null;
+
+    // Reliable ordered layer for DERP fallback (DERP relays can drop bursts).
+    this.derpSendSeq = 1;
+    this.derpUnacked = new Map(); // seq -> { send, sentAt, retries }
+    this.derpWindowWaiters = [];
+    this.derpRetryTimer = null;
+    this.derpRecvNext = 1;
+    this.derpOOO = new Map(); // seq -> Uint8Array
+    this.derpFinSeq = null;
+    this.derpAckTimer = null;
+  }
+
+  attachDataChannel(dc, onOpen) {
+    this.dc = dc;
+    dc.binaryType = "arraybuffer";
+    dc.bufferedAmountLowThreshold = DC_BUFFERED_LOW;
+    dc.onopen = () => {
+      if (this.closed) return;
+      this.usingDC = true;
+      onOpen?.();
+    };
+    dc.onmessage = (event) => {
+      const bytes = new Uint8Array(event.data);
+      if (bytes.length < 1) return;
+      const kind = bytes[0];
+      if (kind === PKT_CTRL) {
+        try {
+          const msg = JSON.parse(dec.decode(bytes.subarray(1)));
+          this.handleRemoteCtrl(msg);
+        } catch {}
+      } else if (kind === PKT_DATA) {
+        this.pushIncoming(bytes.subarray(1));
+      }
+    };
+    dc.onclose = () => {
+      if (this.usingDC && !this.closed && !this.remoteFin) {
+        this.fail(new Error("WebRTC connection closed"));
+      }
+    };
+    dc.onerror = () => {
+      if (this.usingDC && !this.closed && !this.remoteFin) {
+        this.fail(new Error("WebRTC DataChannel error"));
+      }
+    };
+  }
+
+  scheduleDerpAck() {
+    if (this.derpAckTimer || this.closed) return;
+    this.derpAckTimer = setTimeout(() => {
+      this.derpAckTimer = null;
+      if (this.closed) return;
+      try { this.sendCtrlRemote({ type: "ack", next: this.derpRecvNext }); } catch {}
+    }, 10);
+  }
+
+  pushDerpData(body) {
+    if (this.closed || body.length < 4) return;
+    const seq = new DataView(body.buffer, body.byteOffset, 4).getUint32(0, false);
+    const data = body.subarray(4);
+    if (seq < this.derpRecvNext) {
+      this.scheduleDerpAck();
+      return;
+    }
+    if (seq === this.derpRecvNext) {
+      this.pushIncoming(data);
+      this.derpRecvNext += 1;
+      while (this.derpOOO.has(this.derpRecvNext)) {
+        const nextData = this.derpOOO.get(this.derpRecvNext);
+        this.derpOOO.delete(this.derpRecvNext);
+        this.pushIncoming(nextData);
+        this.derpRecvNext += 1;
+      }
+      if (this.derpFinSeq !== null && this.derpRecvNext === this.derpFinSeq) {
+        this.remoteFin = true;
+        this.wakeRecvWaiters();
+      }
+    } else if (this.derpOOO.size < DERP_WINDOW * 4 && !this.derpOOO.has(seq)) {
+      this.derpOOO.set(seq, data.slice());
+    }
+    this.scheduleDerpAck();
+  }
+
+  ensureDerpRetryTimer() {
+    if (this.derpRetryTimer || this.closed) return;
+    this.derpRetryTimer = setInterval(() => {
+      if (this.closed || this.derpUnacked.size === 0) {
+        clearInterval(this.derpRetryTimer);
+        this.derpRetryTimer = null;
+        return;
+      }
+      const now = performance.now();
+      for (const [seq, entry] of this.derpUnacked) {
+        if (now - entry.sentAt < DERP_RETRY_MS) continue;
+        if (entry.retries >= DERP_MAX_RETRIES) {
+          this.fail(new Error("DERP relay dropped packets repeatedly"));
+          return;
+        }
+        entry.retries += 1;
+        entry.sentAt = now;
+        try { entry.send(); } catch {}
+      }
+    }, 150);
+  }
+
+  async waitForDerpWindow() {
+    while (this.derpUnacked.size >= DERP_WINDOW) {
+      if (this.closed) throw this.failError || new Error("Connection closed");
+      await new Promise((resolve, reject) => {
+        this.derpWindowWaiters.push({ resolve, reject });
+      });
+    }
+  }
+
+  wakeDerpWindowWaiters() {
+    while (this.derpWindowWaiters.length) {
+      const waiter = this.derpWindowWaiters.shift();
+      if (this.closed) waiter.reject(this.failError || new Error("Connection closed"));
+      else waiter.resolve();
+    }
+  }
+
+  sendDerpReliable(sendFn) {
+    const seq = this.derpSendSeq++;
+    const doSend = () => sendFn(seq);
+    this.derpUnacked.set(seq, { send: doSend, sentAt: performance.now(), retries: 0 });
+    doSend();
+    this.ensureDerpRetryTimer();
+    return seq;
+  }
+
+  handleRemoteCtrl(msg) {
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "win") {
+      const n = Number(msg.bytes);
+      if (Number.isFinite(n) && n > 0) {
+        this.sendCredit += n;
+        this.wakeCreditWaiters();
+      }
+    } else if (msg.type === "ack") {
+      const next = Number(msg.next);
+      if (Number.isFinite(next) && next > 0) {
+        let freed = false;
+        for (const seq of Array.from(this.derpUnacked.keys())) {
+          if (seq < next) {
+            this.derpUnacked.delete(seq);
+            freed = true;
+          }
+        }
+        if (freed) this.wakeDerpWindowWaiters();
+      }
+    } else if (msg.type === "fin") {
+      if (typeof msg.seq === "number") {
+        if (msg.seq < this.derpRecvNext) {
+          this.scheduleDerpAck();
+        } else if (msg.seq === this.derpRecvNext) {
+          this.derpRecvNext += 1;
+          this.remoteFin = true;
+          this.wakeRecvWaiters();
+          this.scheduleDerpAck();
+        } else {
+          this.derpFinSeq = msg.seq;
+          this.scheduleDerpAck();
+        }
+      } else {
+        this.remoteFin = true;
+        this.wakeRecvWaiters();
+      }
+    } else if (msg.type === "close") {
+      this.remoteFin = true;
+      if (msg.error && !this.failError) this.failError = new Error(String(msg.error));
+      this.wakeRecvWaiters();
+      this.wakeCreditWaiters();
+      this.wakeDerpWindowWaiters();
+    }
+  }
+
+  pushIncoming(bytes) {
+    if (this.closed || !bytes.length) return;
+    const copy = bytes.slice();
+    if (this.recvWaiters.length) {
+      const waiter = this.recvWaiters.shift();
+      this.consumeCredit(copy.length);
+      waiter.resolve(copy);
+    } else {
+      this.recvQueue.push(copy);
+    }
+  }
+
+  consumeCredit(count) {
+    this.pendingCredit += count;
+    if (this.pendingCredit >= REFILL_THRESHOLD && !this.closed && !this.remoteFin) {
+      const grant = this.pendingCredit;
+      this.pendingCredit = 0;
+      this.sendControl({ type: "win", bytes: grant });
+    }
+  }
+
+  sendControl(msg) {
+    if (this.closed) return;
+    if (this.usingDC && this.dc?.readyState === "open") {
+      const body = enc.encode(JSON.stringify(msg));
+      const frame = new Uint8Array(1 + body.length);
+      frame[0] = PKT_CTRL;
+      frame.set(body, 1);
+      try { this.dc.send(frame); return; } catch {}
+    }
+    try { this.sendCtrlRemote(msg); } catch {}
+  }
+
+  async waitForCredit(amount) {
+    while (this.sendCredit <= 0) {
+      if (this.closed) throw this.failError || new Error("Connection closed");
+      await new Promise((resolve, reject) => {
+        this.creditWaiters.push({ resolve, reject });
+      });
+    }
+    return Math.min(amount, this.sendCredit);
+  }
+
+  wakeCreditWaiters() {
+    while (this.creditWaiters.length) {
+      const waiter = this.creditWaiters.shift();
+      if (this.closed) waiter.reject(this.failError || new Error("Connection closed"));
+      else waiter.resolve();
+    }
+  }
+
+  wakeRecvWaiters() {
+    while (this.recvWaiters.length) {
+      const waiter = this.recvWaiters.shift();
+      if (this.recvQueue.length) {
+        const next = this.recvQueue.shift();
+        this.consumeCredit(next.length);
+        waiter.resolve(next);
+      } else if (this.failError) {
+        waiter.reject(this.failError);
+      } else {
+        waiter.resolve(null);
+      }
+    }
+  }
+
+  async waitForDataChannelDrain() {
+    const dc = this.dc;
+    if (!dc || dc.readyState !== "open" || dc.bufferedAmount <= DC_BUFFERED_HIGH) return;
+    await new Promise((resolve) => {
+      const done = () => {
+        dc.removeEventListener("bufferedamountlow", done);
+        dc.removeEventListener("close", done);
+        resolve();
+      };
+      dc.addEventListener("bufferedamountlow", done, { once: true });
+      dc.addEventListener("close", done, { once: true });
+      if (dc.bufferedAmount <= DC_BUFFERED_LOW || dc.readyState !== "open") done();
+    });
+  }
+
+  async write(bytes) {
+    if (this.closed || this.localFin) throw new Error("Stream is closed for writing");
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    let off = 0;
+    while (off < data.length) {
+      const chunkMax = this.usingDC && this.dc?.readyState === "open" ? DC_CHUNK_SIZE : DERP_CHUNK_SIZE;
+      const take = await this.waitForCredit(Math.min(chunkMax, data.length - off));
+      const slice = data.subarray(off, off + take);
+      if (this.usingDC && this.dc?.readyState === "open") {
+        await this.waitForDataChannelDrain();
+        if (this.dc?.readyState !== "open") throw new Error("WebRTC connection lost");
+        const frame = new Uint8Array(1 + slice.length);
+        frame[0] = PKT_DATA;
+        frame.set(slice, 1);
+        this.dc.send(frame);
+      } else {
+        await this.waitForDerpWindow();
+        if (this.closed) throw this.failError || new Error("Connection closed");
+        const copy = slice.slice();
+        this.sendDerpReliable((seq) => this.sendDataRemote(seq, copy));
+      }
+      this.sendCredit -= take;
+      off += take;
+    }
+  }
+
+  async read() {
+    if (this.recvQueue.length) {
+      const next = this.recvQueue.shift();
+      this.consumeCredit(next.length);
+      return next;
+    }
+    if (this.failError) throw this.failError;
+    if (this.remoteFin || this.closed) return null;
+    return new Promise((resolve, reject) => {
+      this.recvWaiters.push({ resolve, reject });
+    });
+  }
+
+  async closeWrite() {
+    if (this.localFin || this.closed) return;
+    this.localFin = true;
+    if (this.usingDC && this.dc?.readyState === "open") {
+      this.sendControl({ type: "fin" });
+    } else {
+      await this.waitForDerpWindow();
+      if (!this.closed) {
+        this.sendDerpReliable((seq) => this.sendCtrlRemote({ type: "fin", seq }));
+      }
+    }
+  }
+
+  fail(error) {
+    if (!this.failError) this.failError = error;
+    this.closed = true;
+    this.wakeRecvWaiters();
+    this.wakeCreditWaiters();
+    this.wakeDerpWindowWaiters();
+    this.cleanup();
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    try { this.sendControl({ type: "close" }); } catch {}
+    this.wakeRecvWaiters();
+    this.wakeCreditWaiters();
+    this.wakeDerpWindowWaiters();
+    this.cleanup();
+  }
+
+  cleanup() {
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+    if (this.derpRetryTimer) {
+      clearInterval(this.derpRetryTimer);
+      this.derpRetryTimer = null;
+    }
+    if (this.derpAckTimer) {
+      clearTimeout(this.derpAckTimer);
+      this.derpAckTimer = null;
+    }
+    this.derpUnacked.clear();
+    this.derpOOO.clear();
+    try { this.dc?.close(); } catch {}
+    try { this.pc?.close(); } catch {}
+    this.dc = null;
+    this.pc = null;
+    this.onClose?.();
+  }
+}
+
+async function fetchDerpMap(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Could not load DERP map (HTTP ${res.status})`);
+  return res.json();
+}
+
+function derpNodeUrl(region) {
+  const node = Array.isArray(region?.Nodes) ? region.Nodes[0] : null;
+  if (!node?.HostName) throw new Error("DERP region has no nodes");
+  return `wss://${node.HostName}/derp`;
+}
+
+async function readPeerStats(pc, peerNodeKey) {
+  if (!pc || typeof pc.getStats !== "function") return null;
+  try {
+    const report = await pc.getStats();
+    let selectedPair = null;
+    const candidates = new Map();
+    for (const stat of report.values()) {
+      if (stat.type === "local-candidate" || stat.type === "remote-candidate") {
+        candidates.set(stat.id, stat);
+      } else if (stat.type === "candidate-pair" && (stat.nominated || stat.selected || stat.state === "succeeded")) {
+        if (!selectedPair || stat.selected || (stat.nominated && !selectedPair.selected)) {
+          selectedPair = stat;
+        }
+      }
+    }
+    if (!selectedPair) return null;
+    const local = candidates.get(selectedPair.localCandidateId);
+    const remote = candidates.get(selectedPair.remoteCandidateId);
+    const isRelay = local?.candidateType === "relay" || remote?.candidateType === "relay";
+    return {
+      peerNodeKey,
+      state: isRelay ? "webrtc-relay" : "direct",
+      candidateProtocol: local?.protocol || remote?.protocol || "",
+      localCandidateType: local?.candidateType || "",
+      remoteCandidateType: remote?.candidateType || "",
+      rttMS: typeof selectedPair.currentRoundTripTime === "number"
+        ? selectedPair.currentRoundTripTime * 1000
+        : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function createJsEngine({
+  onConnection,
+  onTransportChange,
+  onError,
+} = {}) {
+  const nacl = getNacl();
+  let webRTCEnabled = true;
+  let closed = false;
+  let derpMapCache = null;
+
+  const listenKeyPair = nacl.box.keyPair();
+  const listenPsk = nacl.randomBytes(32);
+  let listenRegion = null;
+  let listenDerp = null;
+  let listenAddress = "";
+
+  const peers = new Map(); // peerNodeKey -> transport state
+  const sessions = new Map(); // sidHex -> { stream, cipher, peerPub, pc, isSender, ... }
+  const peerCiphers = new Map(); // peerPubHex -> { cipher, peerPub }
+  const dialClients = new Map(); // regionId -> DerpClient
+
+  function emitTransport() {
+    onTransportChange?.(Array.from(peers.values()));
+  }
+
+  function setPeerState(peerNodeKey, next) {
+    if (!next) peers.delete(peerNodeKey);
+    else peers.set(peerNodeKey, { ...next, peerNodeKey });
+    emitTransport();
+  }
+
+  function removePeerIfIdle(peerNodeKey) {
+    for (const s of sessions.values()) {
+      if (s.stream.peerNodeKey === peerNodeKey && !s.stream.closed) return;
+    }
+    peers.delete(peerNodeKey);
+    emitTransport();
+  }
+
+  function startStatsLoop(stream, pc) {
+    const update = async () => {
+      if (stream.closed || !stream.usingDC) return;
+      const stats = await readPeerStats(pc, stream.peerNodeKey);
+      if (stats && !stream.closed && stream.usingDC) setPeerState(stream.peerNodeKey, stats);
+    };
+    void update();
+    stream.statsTimer = setInterval(() => { void update(); }, 2500);
+  }
+
+  function getServerCipherForPeer(senderPub) {
+    const key = toHex(senderPub);
+    let entry = peerCiphers.get(key);
+    if (!entry) {
+      const recvKey = deriveStreamKey(nacl, listenPsk, senderPub, listenKeyPair.publicKey, "s2r");
+      const sendKey = deriveStreamKey(nacl, listenPsk, listenKeyPair.publicKey, senderPub, "r2s");
+      entry = { cipher: new PeerCipher(sendKey, recvKey), peerPub: senderPub.slice() };
+      peerCiphers.set(key, entry);
+    }
+    return entry.cipher;
+  }
+
+  function sendEncrypted(derp, destPub, cipher, plaintext) {
+    const sealed = cipher.seal(plaintext);
+    derp.sendPacket(destPub, sealed);
+  }
+
+  function makeIceConfig() {
+    return { iceServers: DEFAULT_ICE_SERVERS };
+  }
+
+  function setupReceiverIce(stream, pc, derp, peerPub, cipher) {
+    pc.onicecandidate = (event) => {
+      if (!event.candidate || stream.closed) return;
+      try {
+        sendEncrypted(derp, peerPub, cipher, encodeCtrl(stream.idBytes, {
+          type: "ice",
+          candidate: event.candidate.toJSON(),
+        }));
+      } catch {}
+    };
+    pc.ondatachannel = (event) => {
+      stream.attachDataChannel(event.channel, () => {
+        startStatsLoop(stream, pc);
+      });
+    };
+  }
+
+  async function handleIncomingPacket(srcPub, ciphertext) {
+    const cipher = getServerCipherForPeer(srcPub);
+    const plain = cipher.open(ciphertext);
+    if (!plain || plain.length < 1 + SID_LEN) return;
+    const kind = plain[0];
+    const sidBytes = plain.slice(1, 1 + SID_LEN);
+    const sid = toHex(sidBytes);
+    const body = plain.subarray(1 + SID_LEN);
+    const peerNodeKey = `js:${toHex(srcPub)}`;
+
+    if (kind === PKT_DATA) {
+      const session = sessions.get(sid);
+      if (session) session.stream.pushDerpData(body);
+      return;
+    }
+    if (kind !== PKT_CTRL) return;
+
+    let msg;
+    try {
+      msg = JSON.parse(dec.decode(body));
+    } catch {
+      return;
+    }
+
+    if (msg.type === "open") {
+      if (sessions.has(sid)) return;
+      const peerPub = srcPub.slice();
+      const stream = new StreamConn({
+        idBytes: sidBytes,
+        peerNodeKey,
+        onCtrl: (ctrl) => sendEncrypted(listenDerp, peerPub, cipher, encodeCtrl(sidBytes, ctrl)),
+        onData: (seq, chunk) => sendEncrypted(listenDerp, peerPub, cipher, encodeData(sidBytes, seq, chunk)),
+        onClose: () => {
+          sessions.delete(sid);
+          removePeerIfIdle(peerNodeKey);
+        },
+      });
+      sessions.set(sid, { stream, cipher, peerPub, pendingCandidates: [] });
+      setPeerState(peerNodeKey, {
+        state: msg.webrtc && webRTCEnabled ? "connecting" : "derp",
+      });
+      onConnection?.(stream);
+      return;
+    }
+
+    const session = sessions.get(sid);
+    if (!session) return;
+    const { stream } = session;
+
+    if (msg.type === "offer") {
+      if (!webRTCEnabled || typeof RTCPeerConnection !== "function") {
+        try {
+          sendEncrypted(listenDerp, session.peerPub, cipher, encodeCtrl(sidBytes, { type: "answer-declined" }));
+        } catch {}
+        setPeerState(peerNodeKey, { state: "derp" });
+        return;
+      }
+      try {
+        const pc = new RTCPeerConnection(makeIceConfig());
+        stream.pc = pc;
+        setupReceiverIce(stream, pc, listenDerp, session.peerPub, cipher);
+        await pc.setRemoteDescription(msg.sdp);
+        for (const c of session.pendingCandidates) {
+          await pc.addIceCandidate(c).catch(() => {});
+        }
+        session.pendingCandidates = [];
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        sendEncrypted(listenDerp, session.peerPub, cipher, encodeCtrl(sidBytes, {
+          type: "answer",
+          sdp: pc.localDescription.toJSON(),
+        }));
+        pc.onconnectionstatechange = () => {
+          if (stream.closed) return;
+          if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+            if (!stream.usingDC) setPeerState(peerNodeKey, { state: "derp" });
+          }
+        };
+      } catch {
+        setPeerState(peerNodeKey, { state: "derp" });
+      }
+      return;
+    }
+
+    if (msg.type === "ice" && msg.candidate) {
+      if (stream.pc?.remoteDescription) {
+        await stream.pc.addIceCandidate(msg.candidate).catch(() => {});
+      } else {
+        session.pendingCandidates.push(msg.candidate);
+      }
+      return;
+    }
+
+    stream.handleRemoteCtrl(msg);
+  }
+
+  function handlePeerGone(pubKey) {
+    const peerNodeKey = `js:${toHex(pubKey)}`;
+    for (const s of sessions.values()) {
+      if (s.stream.peerNodeKey === peerNodeKey && !s.stream.usingDC && !s.stream.remoteFin) {
+        s.stream.fail(new Error("Peer disconnected"));
+      }
+    }
+  }
+
+  async function ensureDerpMap(url) {
+    if (!derpMapCache) derpMapCache = await fetchDerpMap(url);
+    return derpMapCache;
+  }
+
+  async function connectListenDerp(derpMapURL) {
+    const map = await ensureDerpMap(derpMapURL);
+    const regions = Object.values(map?.Regions || {});
+    if (!regions.length) throw new Error("DERP map has no regions");
+    // Pick a random starting region and fall back across the rest if unreachable.
+    const start = Math.floor(Math.random() * regions.length);
+    let lastError = null;
+    for (let i = 0; i < regions.length; i += 1) {
+      const region = regions[(start + i) % regions.length];
+      if (closed) throw new Error("Engine closed");
+      try {
+        const client = new DerpClient(derpNodeUrl(region), listenKeyPair, {
+          onPacket: (src, pkt) => { void handleIncomingPacket(src, pkt); },
+          onPeerGone: handlePeerGone,
+          onClose: () => {
+            if (!closed && listenDerp === client) {
+              void reconnectListener(derpMapURL, region);
+            }
+          },
+        });
+        await client.connect();
+        listenRegion = region;
+        listenDerp = client;
+        return;
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw lastError || new Error("Could not connect to any DERP relay");
+  }
+
+  async function reconnectListener(derpMapURL, preferredRegion) {
+    if (closed) return;
+    await new Promise((r) => setTimeout(r, 1500));
+    if (closed) return;
+    try {
+      const client = new DerpClient(derpNodeUrl(preferredRegion), listenKeyPair, {
+        onPacket: (src, pkt) => { void handleIncomingPacket(src, pkt); },
+        onPeerGone: handlePeerGone,
+        onClose: () => {
+          if (!closed && listenDerp === client) {
+            void reconnectListener(derpMapURL, preferredRegion);
+          }
+        },
+      });
+      await client.connect();
+      listenDerp = client;
+    } catch {
+      if (!closed) {
+        void reconnectListener(derpMapURL, preferredRegion);
+      }
+    }
+  }
+
+  async function getDialClient(regionId, derpMapURL) {
+    const existing = dialClients.get(regionId);
+    if (existing?.ready && !existing.closed) return existing;
+    const map = await ensureDerpMap(derpMapURL);
+    const region = map?.Regions?.[String(regionId)];
+    if (!region) throw new Error(`Unknown relay region ${regionId}`);
+    const kp = nacl.box.keyPair();
+    const client = new DerpClient(derpNodeUrl(region), kp, {
+      onPacket: (src, pkt) => {
+        const handler = client._packetHandlers.get(toHex(src));
+        if (handler) handler(pkt);
+      },
+      onPeerGone: (pubKey) => {
+        const peerNodeKey = `js:${toHex(pubKey)}`;
+        for (const s of sessions.values()) {
+          if (s.stream.peerNodeKey === peerNodeKey && !s.stream.usingDC && !s.stream.remoteFin) {
+            s.stream.fail(new Error("Receiver is offline or closed the tab"));
+          }
+        }
+      },
+      onClose: () => {
+        if (dialClients.get(regionId) === client) dialClients.delete(regionId);
+      },
+    });
+    client._packetHandlers = new Map();
+    client._ciphers = new Map();
+    await client.connect();
+    dialClients.set(regionId, client);
+    return client;
+  }
+
+  return {
+    engine: "js",
+
+    setWebRTCEnabled(enabled) {
+      webRTCEnabled = Boolean(enabled);
+    },
+
+    async listenWithIdentity(derpMapURL) {
+      await connectListenDerp(derpMapURL);
+      listenAddress = encodeAddress(listenRegion.RegionID, listenKeyPair.publicKey, listenPsk);
+      return {
+        address: listenAddress,
+        nodeKey: `js:${toHex(listenKeyPair.publicKey)}`,
+        region: listenRegion,
+      };
+    },
+
+    async describeAddress(address) {
+      const parsed = parseAddress(address);
+      const map = derpMapCache;
+      const region = map?.Regions?.[String(parsed.regionId)] || null;
+      return {
+        RegionID: parsed.regionId,
+        Region: region ? [region] : [],
+      };
+    },
+
+    async dial(address, derpMapURL, { signal } = {}) {
+      if (closed) throw new Error("Engine is closed");
+      const target = parseAddress(address);
+      if (signal?.aborted) throw signal.reason || new Error("Aborted");
+
+      const client = await getDialClient(target.regionId, derpMapURL);
+      if (signal?.aborted) throw signal.reason || new Error("Aborted");
+
+      const targetKey = target.pubKeyHex;
+      let cipher = client._ciphers.get(targetKey);
+      if (!cipher) {
+        const sendKey = deriveStreamKey(nacl, target.psk, client.keyPair.publicKey, target.pubKey, "s2r");
+        const recvKey = deriveStreamKey(nacl, target.psk, target.pubKey, client.keyPair.publicKey, "r2s");
+        cipher = new PeerCipher(sendKey, recvKey);
+        client._ciphers.set(targetKey, cipher);
+      }
+
+      const sidBytes = nacl.randomBytes(SID_LEN);
+      const sid = toHex(sidBytes);
+      const peerNodeKey = `js:${targetKey}`;
+      const pendingCandidates = [];
+      let answerDeclined = null;
+
+      const stream = new StreamConn({
+        idBytes: sidBytes,
+        peerNodeKey,
+        onCtrl: (ctrl) => sendEncrypted(client, target.pubKey, cipher, encodeCtrl(sidBytes, ctrl)),
+        onData: (seq, chunk) => sendEncrypted(client, target.pubKey, cipher, encodeData(sidBytes, seq, chunk)),
+        onClose: () => {
+          sessions.delete(sid);
+          removePeerIfIdle(peerNodeKey);
+        },
+      });
+      sessions.set(sid, { stream, cipher, peerPub: target.pubKey, pendingCandidates });
+
+      if (!client._packetHandlers.has(targetKey)) {
+        client._packetHandlers.set(targetKey, (ciphertext) => {
+          const plain = cipher.open(ciphertext);
+          if (!plain || plain.length < 1 + SID_LEN) return;
+          const kind = plain[0];
+          const pktSid = toHex(plain.subarray(1, 1 + SID_LEN));
+          const body = plain.subarray(1 + SID_LEN);
+          const session = sessions.get(pktSid);
+          if (!session) return;
+          if (kind === PKT_DATA) {
+            session.stream.pushDerpData(body);
+            return;
+          }
+          if (kind !== PKT_CTRL) return;
+          let msg;
+          try { msg = JSON.parse(dec.decode(body)); } catch { return; }
+          if (msg.type === "answer" && session.onAnswer) {
+            void session.onAnswer(msg.sdp);
+          } else if (msg.type === "answer-declined" && session.onAnswerDeclined) {
+            session.onAnswerDeclined();
+          } else if (msg.type === "ice" && msg.candidate && session.onIce) {
+            void session.onIce(msg.candidate);
+          } else {
+            session.stream.handleRemoteCtrl(msg);
+          }
+        });
+      }
+
+      const tryWebRTC = webRTCEnabled && typeof RTCPeerConnection === "function";
+      setPeerState(peerNodeKey, { state: tryWebRTC ? "connecting" : "derp" });
+
+      sendEncrypted(client, target.pubKey, cipher, encodeCtrl(sidBytes, {
+        type: "open",
+        webrtc: tryWebRTC,
+      }));
+
+      if (tryWebRTC) {
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = (state) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(waitTimer);
+            if (!stream.closed && !stream.usingDC && state) {
+              // Lock this stream to DERP so late WebRTC open can't reorder chunks.
+              try { stream.dc?.close(); } catch {}
+              try { stream.pc?.close(); } catch {}
+              stream.dc = null;
+              stream.pc = null;
+              setPeerState(peerNodeKey, { state });
+            }
+            resolve();
+          };
+          const waitTimer = setTimeout(() => finish("derp"), WEBRTC_WAIT_MS);
+
+          answerDeclined = () => finish("derp");
+          const session = sessions.get(sid);
+          if (!session) { finish("derp"); return; }
+
+          const pc = new RTCPeerConnection(makeIceConfig());
+          stream.pc = pc;
+          const dc = pc.createDataChannel("catdrop", { ordered: true });
+          stream.attachDataChannel(dc, () => {
+            startStatsLoop(stream, pc);
+            finish();
+          });
+
+          pc.onicecandidate = (event) => {
+            if (!event.candidate || stream.closed) return;
+            try {
+              sendEncrypted(client, target.pubKey, cipher, encodeCtrl(sidBytes, {
+                type: "ice",
+                candidate: event.candidate.toJSON(),
+              }));
+            } catch {}
+          };
+          pc.onconnectionstatechange = () => {
+            if (pc.connectionState === "failed") finish("derp");
+          };
+
+          session.onAnswerDeclined = answerDeclined;
+          session.onAnswer = async (sdp) => {
+            try {
+              await pc.setRemoteDescription(sdp);
+              for (const c of pendingCandidates) {
+                await pc.addIceCandidate(c).catch(() => {});
+              }
+              pendingCandidates.length = 0;
+            } catch {
+              finish("derp");
+            }
+          };
+          session.onIce = async (candidate) => {
+            if (pc.remoteDescription) {
+              await pc.addIceCandidate(candidate).catch(() => {});
+            } else {
+              pendingCandidates.push(candidate);
+            }
+          };
+
+          pc.createOffer()
+            .then((offer) => pc.setLocalDescription(offer))
+            .then(() => {
+              if (stream.closed) { finish(); return; }
+              sendEncrypted(client, target.pubKey, cipher, encodeCtrl(sidBytes, {
+                type: "offer",
+                sdp: pc.localDescription.toJSON(),
+              }));
+            })
+            .catch(() => finish("derp"));
+        });
+      }
+
+      return stream;
+    },
+
+    close() {
+      closed = true;
+      for (const s of Array.from(sessions.values())) {
+        try { void s.stream.close(); } catch {}
+      }
+      sessions.clear();
+      try { listenDerp?.close(); } catch {}
+      listenDerp = null;
+      for (const client of dialClients.values()) {
+        try { client.close(); } catch {}
+      }
+      dialClients.clear();
+      peers.clear();
+      emitTransport();
+    },
+  };
+}
