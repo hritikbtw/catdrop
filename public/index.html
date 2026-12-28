@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="CatDrop: encrypted browser-to-browser file transfer over tailcat with WebRTC and DERP fallback. Static site, no backend.">
+  <title>CatDrop</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <a class="brand" href="./" aria-label="CatDrop home">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M7.5 13 6 5.5l6.5 4a15 15 0 0 1 7 0L26 5.5 24.5 13a9 9 0 1 1-17 0Z" fill="currentColor"/>
+          <circle cx="12.2" cy="16.8" r="1.4" fill="var(--bg)"/>
+          <circle cx="19.8" cy="16.8" r="1.4" fill="var(--bg)"/>
+        </svg>
+        <span>CatDrop</span>
+      </a>
+      <div class="status" id="path-status" data-state="loading" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span class="status-label" id="path-label">Starting…</span>
+        <span class="status-detail" id="path-detail">Loading WASM</span>
+      </div>
+    </header>
+
+    <div class="alert" id="alert" role="alert" hidden>
+      <span id="alert-text"></span>
+      <button type="button" class="text-btn" id="alert-close">Dismiss</button>
+    </div>
+
+    <main class="workspace" id="workspace">
+      <section class="pane pane-receive" aria-labelledby="receive-title">
+        <div class="pane-head">
+          <h1 id="receive-title">Receive</h1>
+          <span class="pane-meta">Ephemeral</span>
+        </div>
+
+        <div class="engine-notice" id="engine-notice">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="engine-notice-text">Loading engine (~6 MB)…</span>
+        </div>
+
+        <div id="address-area" hidden>
+          <label class="field-label" for="listen-addr">Your address</label>
+          <div class="address-box">
+            <code class="address" id="listen-addr" tabindex="0"></code>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn" id="copy-addr">
+              <svg class="btn-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
+              <span>Copy address</span>
+            </button>
+            <button type="button" class="btn" id="copy-link">
+              <svg class="btn-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.6 9.4a2.8 2.8 0 0 0 4 0l2-2a2.8 2.8 0 0 0-4-4L7.5 4.5M9.4 6.6a2.8 2.8 0 0 0-4 0l-2 2a2.8 2.8 0 0 0 4 4l1.1-1.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+              <span>Copy link</span>
+            </button>
+            <button type="button" class="btn btn-icon-only" id="show-qr" title="Show QR code" aria-label="Show QR code" disabled>
+              <svg class="btn-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2.5h4v4h-4zM9.5 2.5h4v4h-4zM2.5 9.5h4v4h-4zM9.5 9.5h1.5v1.5H9.5zM12 12h1.5v1.5H12zM9.5 12h1.5v1.5H9.5zM12 9.5h1.5V11H12z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>
+              <span>QR</span>
+            </button>
+          </div>
+          <span class="sr-only" id="copy-note" aria-live="polite"></span>
+        </div>
+
+        <div class="queue-section">
+          <div class="queue-head">
+            <h2>Incoming</h2>
+            <div class="queue-head-right">
+              <button type="button" class="text-btn subtle" id="clear-incoming" hidden>Clear finished</button>
+              <span class="count" id="incoming-count">0</span>
+            </div>
+          </div>
+          <ul class="file-list" id="incoming-list"></ul>
+          <p class="empty" id="incoming-empty">No incoming files yet.</p>
+        </div>
+      </section>
+
+      <section class="pane pane-send" aria-labelledby="send-title">
+        <div class="pane-head">
+          <h1 id="send-title">Send</h1>
+          <span class="pane-meta" id="send-meta">End-to-end encrypted</span>
+        </div>
+
+        <label class="field-label" for="send-addr">Recipient address</label>
+        <div class="input-group">
+          <input type="text" id="send-addr" class="input mono" placeholder="tc... or invite link" spellcheck="false" autocomplete="off" autocapitalize="off">
+          <button type="button" class="input-btn" id="scan-btn" title="Scan QR code" aria-label="Scan QR code">
+            <svg class="btn-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5.5V4a1.5 1.5 0 0 1 1.5-1.5h1.5M10.5 2.5H12A1.5 1.5 0 0 1 13.5 4v1.5M13.5 10.5V12a1.5 1.5 0 0 1-1.5 1.5h-1.5M5.5 13.5H4A1.5 1.5 0 0 1 2.5 12v-1.5M2.5 8h11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <span>Scan</span>
+          </button>
+        </div>
+
+        <div class="field-block">
+          <label class="field-label" for="file-input">Files</label>
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose files or drop files here">
+            <input type="file" id="file-input" multiple hidden>
+            <svg class="drop-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M8 10.5v-7m0 0L5.2 6.3M8 3.5l2.8 2.8M2.5 10.5v1.5a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5v-1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>Drop files here or <u>browse</u></span>
+          </div>
+        </div>
+
+        <div class="queue-section queue-compact">
+          <div class="queue-head" id="outgoing-head" hidden>
+            <h2>Selected</h2>
+            <div class="queue-head-right">
+              <button type="button" class="text-btn subtle" id="clear-outgoing" hidden>Clear finished</button>
+              <span class="count" id="outgoing-count">0</span>
+            </div>
+          </div>
+          <ul class="file-list" id="outgoing-list"></ul>
+          <p class="empty" id="outgoing-empty" hidden>No files selected.</p>
+        </div>
+
+        <div class="send-footer">
+          <button type="button" class="btn btn-primary btn-send" id="send-btn" disabled>Send files</button>
+        </div>
+      </section>
+    </main>
+
+    <details class="details">
+      <summary class="details-summary">
+        <span>Connection details</span>
+        <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </summary>
+      <div class="details-body">
+        <label class="toggle-row" for="webrtc-toggle">
+          <span class="toggle-text">
+            <strong>Direct P2P (WebRTC)</strong>
+            <span class="toggle-desc" id="webrtc-note">Uses STUN inside the encrypted tunnel, with DERP fallback.</span>
+          </span>
+          <span class="switch">
+            <input type="checkbox" id="webrtc-toggle" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+          </span>
+        </label>
+
+        <dl class="meta-grid" id="details-grid">
+          <div><dt>Relay</dt><dd id="detail-region">-</dd></div>
+          <div><dt>Transport</dt><dd id="detail-transport">-</dd></div>
+          <div><dt>DERP map</dt><dd><code>derpmap.json</code></dd></div>
+          <div class="span-full"><dt>Node key</dt><dd><code id="detail-node">-</code></dd></div>
+        </dl>
+
+        <p class="fine-print">
+          Bootstraps via public <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a> DERP relays (<code>tailcat.dev</code>) and upgrades via <code>stun.l.google.com</code> (no TURN). Static site, no backend, no storage; reloading invalidates your address. Powered by <a href="https://github.com/tailfile/tailcat-wasm" target="_blank" rel="noreferrer">tailcat-wasm</a> · <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>.
+        </p>
+      </div>
+    </details>
+
+    <footer class="footer">
+      <span>Alpha — experimental WebRTC transport, not security-reviewed. Do not send sensitive data.</span>
+      <span class="footer-links">
+        <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a>
+        <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>
+      </span>
+    </footer>
+  </div>
+
+  <dialog id="qr-dialog" class="dialog" aria-labelledby="qr-title">
+    <div class="dialog-head">
+      <h3 id="qr-title">Invite QR</h3>
+      <button type="button" class="icon-close" id="qr-close" aria-label="Close">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div class="qr-frame" id="qr-code"></div>
+      <p class="dialog-caption">Scan with a camera to open this invite link, or use <strong>Scan</strong> inside CatDrop.</p>
+    </div>
+  </dialog>
+
+  <dialog id="scan-dialog" class="dialog" aria-labelledby="scan-title">
+    <div class="dialog-head">
+      <h3 id="scan-title">Scan QR</h3>
+      <button type="button" class="icon-close" id="scan-close" aria-label="Close">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div class="scanner-frame">
+        <video id="scan-video" playsinline muted></video>
+        <div class="scanner-reticle" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+      </div>
+      <p class="scanner-status" id="scan-status" role="status" aria-live="polite">Point your camera at the receiver's QR code.</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="scan-cancel">Cancel</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="./vendor/qrcode-generator.js"></script>
+  <script src="./vendor/jsQR.js"></script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
