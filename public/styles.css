@@ -1033,13 +1033,21 @@ code, .mono {
   padding: 16px;
 }
 
+.qr-inline {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 14px;
+}
+
 .qr-frame {
+  flex: none;
   display: grid;
   place-items: center;
-  width: min(100%, 268px);
+  width: 176px;
   aspect-ratio: 1;
-  margin: 0 auto;
-  padding: 6px;
+  padding: 4px;
+  border: 1px solid var(--border);
   border-radius: 8px;
   background: #ffffff;
 }
@@ -1050,11 +1058,16 @@ code, .mono {
   height: 100%;
 }
 
-.dialog-caption {
-  margin: 12px 0 0;
-  text-align: center;
+.qr-hint {
+  margin: 0;
   font-size: 12px;
+  line-height: 1.5;
   color: var(--text-3);
+}
+
+.qr-hint strong {
+  color: var(--text-2);
+  font-weight: 500;
 }
 
 .dialog-actions {
@@ -1152,6 +1165,16 @@ code, .mono {
   .meta-grid {
     grid-template-columns: 1fr;
     gap: 10px;
+  }
+
+  .qr-inline {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .qr-frame {
+    width: min(100%, 212px);
   }
 
   .btn,

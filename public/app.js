@@ -32,10 +32,7 @@ const ui = {
   copyAddr: $("copy-addr"),
   copyLink: $("copy-link"),
   copyNote: $("copy-note"),
-  showQr: $("show-qr"),
-  qrDialog: $("qr-dialog"),
   qrCode: $("qr-code"),
-  qrClose: $("qr-close"),
   scanBtn: $("scan-btn"),
   scanDialog: $("scan-dialog"),
   scanVideo: $("scan-video"),
@@ -1080,7 +1077,7 @@ async function boot() {
     listener = await runtime.listenWithIdentity(DERP_MAP_URL);
     ui.listenAddr.textContent = listener.address;
     ui.addressArea.hidden = false;
-    ui.showQr.disabled = false;
+    renderQrCode();
     ui.engineNotice.hidden = true;
     ui.detailNode.textContent = listener.nodeKey || "-";
     renderTransport();
@@ -1197,7 +1194,7 @@ function renderQrCode() {
     qr.make();
     container.innerHTML = qr.createSvgTag({
       cellSize: 4,
-      margin: 8,
+      margin: 6,
       scalable: true,
       alt: "QR code for the CatDrop invite link",
       title: "Scan to send a file to this receiver",
@@ -1206,16 +1203,6 @@ function renderQrCode() {
     container.textContent = "Could not create a QR code for this address.";
   }
 }
-
-ui.showQr.addEventListener("click", () => {
-  if (!listener?.address) return;
-  renderQrCode();
-  if (!ui.qrDialog.open) ui.qrDialog.showModal();
-});
-ui.qrClose.addEventListener("click", () => ui.qrDialog.close());
-ui.qrDialog.addEventListener("click", (event) => {
-  if (event.target === ui.qrDialog) ui.qrDialog.close();
-});
 
 /* ---------- QR scanner ---------- */
 
