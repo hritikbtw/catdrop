@@ -30,7 +30,8 @@ const MAX_TEXT_LEN = 64 * 1024;
 const DIAL_TIMEOUT_MS = 90_000;
 const MSG_RETRY_MS = 2500;
 const MSG_MAX_RETRIES = 6;
-const HEARTBEAT_MS = 6000;
+const HEARTBEAT_MS = 3000;
+const HEARTBEAT_TIMEOUT_MS = 10_000;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -62,10 +63,6 @@ const ui = {
   shell: $("shell"),
   pairView: $("pair-view"),
   sessionView: $("session-view"),
-  sessionSub: $("session-sub"),
-  subSep: $("sub-sep"),
-  subDot: $("sub-dot"),
-  subLabel: $("sub-label"),
   pathStatus: $("path-status"),
   pathLabel: $("path-label"),
   pathDetail: $("path-detail"),
@@ -102,7 +99,6 @@ const ui = {
   previewSub: $("preview-sub"),
   previewImg: $("preview-img"),
   previewClose: $("preview-close"),
-  peerTag: $("peer-tag"),
   chatScroll: $("chat-scroll"),
   chatLog: $("chat-log"),
   dropOverlay: $("drop-overlay"),
@@ -123,6 +119,7 @@ const ui = {
   engineFootnote: $("engine-footnote"),
   webrtcToggle: $("webrtc-toggle"),
   webrtcNote: $("webrtc-note"),
+  detailPeer: $("detail-peer"),
   detailRegion: $("detail-region"),
   detailNode: $("detail-node"),
   detailTransport: $("detail-transport"),
@@ -342,7 +339,7 @@ function peerDetail(peer) {
     }
     if (typeof peer.rttMS === "number") parts.push(`${Math.max(1, Math.round(peer.rttMS))} ms`);
   } else if (peer.state === "connecting") {
-    parts.push("negotiating WebRTC");
+    parts.push(peer.detail || "negotiating WebRTC");
   } else if (peer.state === "derp") {
     parts.push(webRTCEnabled ? "relay fallback" : "WebRTC off");
   }
@@ -355,34 +352,33 @@ function currentTransportState() {
   return peer?.state || "derp";
 }
 
-function updateSessionSub(state, label, detail) {
-  ui.sessionSub.dataset.state = state || "idle";
-  const hasPeer = Boolean(ui.peerTag.textContent);
-  ui.subSep.hidden = !hasPeer;
-  const text = detail && state === "direct" ? `${label} · ${detail.split(" · ").pop()}` : label;
-  ui.subLabel.textContent = text || "";
+function updateDisconnectButton(state, label) {
+  ui.disconnectBtn.dataset.state = state || "idle";
+  const tip = label ? `Disconnect · ${label}` : "Disconnect";
+  ui.disconnectBtn.title = tip;
+  ui.disconnectBtn.setAttribute("aria-label", tip);
 }
 
 function renderTransport() {
   if (fatalError) {
     setPath("error", "Stopped", fatalError);
-    updateSessionSub("error", "Stopped", "");
+    updateDisconnectButton("error", "Stopped");
     ui.detailTransport.textContent = "Stopped after error";
   } else if (!runtime || !listener) {
     setPath("loading", "Connecting…", engineMode === "wasm" ? "Loading WASM" : "Starting relay");
-    updateSessionSub("connecting", "Connecting…", "");
+    updateDisconnectButton("connecting", "Connecting…");
     ui.detailTransport.textContent = "Loading…";
   } else if (connecting) {
     setPath("connecting", "Reconnecting…", "Handshaking");
-    updateSessionSub("connecting", "Reconnecting…", "");
+    updateDisconnectButton("connecting", "Reconnecting…");
     ui.detailTransport.textContent = "Pairing…";
   } else if (sessionEnded && !session) {
     setPath("idle", "Disconnected", "");
-    updateSessionSub("idle", "Disconnected", "");
+    updateDisconnectButton("idle", "Disconnected");
     ui.detailTransport.textContent = "Disconnected";
   } else if (!session) {
     setPath("idle", "Ready", "Not paired");
-    updateSessionSub("idle", "Ready", "");
+    updateDisconnectButton("idle", "");
     ui.detailTransport.textContent = webRTCEnabled ? "WebRTC (STUN, DERP fallback)" : "DERP relay only";
   } else {
     const peer = activePeers.get(session.peerNodeKey) || Array.from(activePeers.values())[0];
@@ -395,7 +391,7 @@ function renderTransport() {
     };
     const detail = peerDetail(peer);
     setPath(state, labels[state] || "Paired", detail);
-    updateSessionSub(state, labels[state] || "Paired", detail);
+    updateDisconnectButton(state, labels[state] || "Paired");
     ui.detailTransport.textContent = `${labels[state] || state}${detail ? ` · ${detail}` : ""}`;
   }
 }
@@ -403,7 +399,7 @@ function renderTransport() {
 function formatPeerShort(key) {
   if (!key) return "";
   const clean = String(key).replace(/^(nodekey:|js:)/, "");
-  return clean.length >= 4 ? `peer·${clean.slice(0, 4)}` : `peer·${clean}`;
+  return clean.length >= 4 ? clean.slice(0, 4) : clean;
 }
 
 let lastViewportHeight = 0;
@@ -436,7 +432,6 @@ function syncView() {
   ui.shell.classList.toggle("in-session", showSession);
   ui.pairView.hidden = showSession;
   ui.sessionView.hidden = !showSession;
-  ui.sessionSub.hidden = !showSession;
   ui.disconnectBtn.hidden = !paired;
   ui.chatComposer.hidden = !paired;
   ui.disconnectedBar.hidden = !sessionEnded || paired;
@@ -448,10 +443,8 @@ function syncView() {
     ui.dropOverlay.hidden = true;
     dragDepth = 0;
   }
-  if (paired && session.peerNodeKey) {
-    ui.peerTag.textContent = formatPeerShort(session.peerNodeKey);
-  }
-  ui.peerTag.hidden = !showSession || !ui.peerTag.textContent;
+  const peerKey = paired ? session.peerNodeKey : lastPeerNodeKey;
+  ui.detailPeer.textContent = peerKey ? formatPeerShort(peerKey) : "-";
   syncViewportHeight();
   updateConnectButton();
   updateEngineUI();
@@ -1065,16 +1058,29 @@ class PairedSession {
     this._sendView = new DataView(this._sendBuf.buffer);
     this.lastRecvAt = performance.now();
     this.heartbeatTimer = null;
+    this.livenessTimer = null;
     this.retryTimer = null;
+    this.conn.onDerpReconnect = () => {
+      if (!this.closed) {
+        void this.sendFrame(F_PING, 0).catch(() => {});
+      }
+    };
   }
 
   startTimers() {
+    this.lastRecvAt = performance.now();
     this.sendHello();
     this.flushPendingTexts();
     this.heartbeatTimer = setInterval(() => {
       if (this.closed) return;
       void this.sendFrame(F_PING, 0).catch(() => {});
     }, HEARTBEAT_MS);
+    this.livenessTimer = setInterval(() => {
+      if (this.closed) return;
+      if (performance.now() - this.lastRecvAt >= HEARTBEAT_TIMEOUT_MS) {
+        this.destroy(null, "Connection lost.");
+      }
+    }, 1000);
     this.retryTimer = setInterval(() => {
       if (this.closed) return;
       const now = performance.now();
@@ -1339,7 +1345,7 @@ class PairedSession {
       }
     } catch (err) {
       const msg = String(err?.message || err || "");
-      const isNormalDrop = /Peer disconnected|Connection closed|Receiver is offline|stopped responding|WebRTC connection/i.test(msg);
+      const isNormalDrop = /Peer disconnected|Connection lost|Connection closed|Receiver is offline|stopped responding|WebRTC connection/i.test(msg);
       if (isNormalDrop) {
         disconnectMsg = "Connection lost.";
       } else if (!this.closed && !intentionalBye) {
@@ -1347,7 +1353,12 @@ class PairedSession {
       }
     } finally {
       if (session === this) {
-        this.destroy(null, intentionalBye ? "Peer disconnected." : disconnectMsg);
+        if (this.localBye) {
+          this.destroy(null, "Session ended.", "bye");
+        } else {
+          const cleanBye = intentionalBye || Boolean(this.conn.peerClosedBye);
+          this.destroy(null, cleanBye ? "Peer disconnected." : disconnectMsg);
+        }
       }
     }
   }
@@ -1690,14 +1701,20 @@ class PairedSession {
 
   async disconnect() {
     if (this.closed) return;
-    try { await this.sendFrame(F_BYE, 0); } catch {}
-    this.destroy(null, "Session ended.");
+    this.localBye = true;
+    try {
+      await this.sendFrame(F_BYE, 0);
+      await this.conn.flushPendingDerp?.(350);
+    } catch {}
+    this.destroy(null, "Session ended.", "bye");
   }
 
-  destroy(notice, endedText = null) {
+  destroy(notice, endedText = null, closeReason = null) {
     if (this.closed) return;
     this.closed = true;
+    this.conn.onDerpReconnect = null;
     if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
+    if (this.livenessTimer) { clearInterval(this.livenessTimer); this.livenessTimer = null; }
     if (this.retryTimer) { clearInterval(this.retryTimer); this.retryTimer = null; }
     for (const entry of this.priorityQueue) {
       entry.reject(new Error("Disconnected"));
@@ -1732,12 +1749,12 @@ class PairedSession {
     }
     this.outgoing.clear();
     this.incoming.clear();
-    void this.conn.close().catch(() => {});
+    void this.conn.close(closeReason).catch(() => {});
     if (session === this) {
       session = null;
       if (timeline.length > 0 && !closing) {
         sessionEnded = true;
-        disconnectedLabel = endedText || "Peer disconnected.";
+        disconnectedLabel = endedText || "Connection lost.";
       } else {
         sessionEnded = false;
       }

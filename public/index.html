@@ -20,15 +20,7 @@
               <circle cx="12.2" cy="16.8" r="1.4" fill="var(--bg)"/>
               <circle cx="19.8" cy="16.8" r="1.4" fill="var(--bg)"/>
             </svg>
-            <span class="brand-stack">
-              <span class="brand-name">CatDrop</span>
-              <span class="session-sub" id="session-sub" hidden>
-                <span class="peer-tag mono" id="peer-tag"></span>
-                <span class="sub-sep" id="sub-sep" hidden>·</span>
-                <span class="sub-dot" id="sub-dot" aria-hidden="true"></span>
-                <span class="sub-label" id="sub-label"></span>
-              </span>
-            </span>
+            <span class="brand-name">CatDrop</span>
           </a>
         </div>
         <div class="topbar-right">
@@ -217,8 +209,9 @@
       </label>
 
       <dl class="meta-grid" id="details-grid">
+        <div><dt>Peer</dt><dd><code id="detail-peer">-</code></dd></div>
         <div><dt>Relay</dt><dd id="detail-region">-</dd></div>
-        <div><dt>Transport</dt><dd id="detail-transport">-</dd></div>
+        <div class="span-full"><dt>Transport</dt><dd id="detail-transport">-</dd></div>
         <div><dt>DERP map</dt><dd><code>derpmap.json</code></dd></div>
         <div class="span-full"><dt>Node key</dt><dd><code id="detail-node">-</code></dd></div>
       </dl>

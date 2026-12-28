@@ -40,8 +40,8 @@ const SID_LEN = 16;
 const DERP_CHUNK_SIZE = 31 * 1024;
 const DERP_WINDOW = 16;
 const DERP_RETRY_MS = 450;
-const DERP_RETRY_MAX_MS = 4000;
-const DERP_MAX_RETRIES = 20;
+const DERP_RETRY_MAX_MS = 2500;
+const DERP_MAX_RETRIES = 10;
 const DC_CHUNK_SIZE = 64 * 1024;
 const DC_BUFFERED_HIGH = 1024 * 1024;
 const DC_BUFFERED_LOW = 512 * 1024;
@@ -49,7 +49,7 @@ const INITIAL_CREDIT = 8 * 1024 * 1024;
 const REFILL_THRESHOLD = 2 * 1024 * 1024;
 const WEBRTC_WAIT_MS = 6500;
 const ICE_RESTART_GRACE_MS = 8000;
-const PEER_GONE_GRACE_MS = 30_000;
+const PEER_GONE_GRACE_MS = 6_000;
 const DERP_CONNECT_TIMEOUT_MS = 10_000;
 const ADDR_PREFIX = "cd1";
 
@@ -384,7 +384,7 @@ function encodeData(sidBytes, seq, chunk) {
 // Unified reliable byte stream over either WebRTC DataChannel or DERP relay,
 // with receiver-driven credit flow control so senders pause until accepted.
 class StreamConn {
-  constructor({ idBytes, peerNodeKey, onCtrl, onData, onClose, onFallbackDerp }) {
+  constructor({ idBytes, peerNodeKey, onCtrl, onData, onClose, onFallbackDerp, onPeerDerpGoneFallback }) {
     this.idBytes = idBytes;
     this.id = toHex(idBytes);
     this.peerNodeKey = peerNodeKey;
@@ -392,12 +392,16 @@ class StreamConn {
     this.sendDataRemote = onData;
     this.onClose = onClose;
     this.onFallbackDerp = onFallbackDerp;
+    this.onPeerDerpGoneFallback = onPeerDerpGoneFallback;
+    this.onDerpReconnect = null;
 
     this.dc = null;
     this.pc = null;
     this.usingDC = false;
     this.dcRestarting = false;
     this.peerGoneTimer = null;
+    this.peerDerpGone = false;
+    this.peerClosedBye = false;
 
     this.recvQueue = [];
     this.recvWaiters = [];
@@ -448,7 +452,10 @@ class StreamConn {
       this.dcLostPending = false;
       try { this.sendCtrlRemote({ type: "dc-lost-ack" }); } catch {}
     }
-    if (wasUsingDC) this.onFallbackDerp?.();
+    if (wasUsingDC) {
+      this.onFallbackDerp?.();
+      if (this.peerDerpGone) this.onPeerDerpGoneFallback?.();
+    }
   }
 
   attachDataChannel(dc, onOpen) {
@@ -562,7 +569,7 @@ class StreamConn {
         const wait = Math.min(DERP_RETRY_MAX_MS, DERP_RETRY_MS * Math.pow(1.4, entry.retries));
         if (now - entry.sentAt < wait) continue;
         if (entry.retries >= DERP_MAX_RETRIES) {
-          this.fail(new Error("Connection lost (peer stopped responding over relay)."));
+          this.fail(new Error("Connection lost."));
           return;
         }
         entry.retries += 1;
@@ -570,6 +577,28 @@ class StreamConn {
         try { entry.send(); } catch {}
       }
     }, 150);
+  }
+
+  kickDerpRetries() {
+    if (this.closed) return;
+    const now = performance.now();
+    if (this.dcLostPending) {
+      this.dcLostSentAt = now;
+      try { this.sendCtrlRemote({ type: "dc-lost" }); } catch {}
+    }
+    for (const entry of this.derpUnacked.values()) {
+      entry.sentAt = now;
+      try { entry.send(); } catch {}
+    }
+    this.onDerpReconnect?.();
+  }
+
+  async flushPendingDerp(timeoutMs = 350) {
+    if (this.closed || this.usingDC || this.derpUnacked.size === 0) return;
+    const deadline = performance.now() + timeoutMs;
+    while (!this.closed && !this.usingDC && this.derpUnacked.size > 0 && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
   }
 
   async waitForDerpWindow(maxWindow = DERP_WINDOW) {
@@ -637,7 +666,10 @@ class StreamConn {
       }
     } else if (msg.type === "dc-lost") {
       this.fallbackToDerp(false);
+    } else if (msg.type === "dc-lost-ack") {
+      this.dcLostPending = false;
     } else if (msg.type === "close") {
+      if (msg.reason === "bye") this.peerClosedBye = true;
       this.remoteFin = true;
       if (msg.error && !this.failError) this.failError = new Error(String(msg.error));
       this.wakeRecvWaiters();
@@ -655,6 +687,7 @@ class StreamConn {
   }
 
   clearPeerGoneTimer() {
+    this.peerDerpGone = false;
     if (this.peerGoneTimer) {
       clearTimeout(this.peerGoneTimer);
       this.peerGoneTimer = null;
@@ -818,10 +851,10 @@ class StreamConn {
     this.cleanup();
   }
 
-  async close() {
+  async close(reason = null) {
     if (this.closed) return;
+    try { this.sendControl(reason ? { type: "close", reason } : { type: "close" }); } catch {}
     this.closed = true;
-    try { this.sendControl({ type: "close" }); } catch {}
     this.wakeRecvWaiters();
     this.wakeCreditWaiters();
     this.wakeDerpWindowWaiters();
@@ -1136,6 +1169,9 @@ export async function createJsEngine({
         onFallbackDerp: () => {
           if (!stream.closed) setPeerState(peerNodeKey, { state: "derp" });
         },
+        onPeerDerpGoneFallback: () => {
+          schedulePeerGoneFail(stream, "Connection lost.");
+        },
         onClose: () => {
           sessions.delete(sid);
           removePeerIfIdle(peerNodeKey);
@@ -1223,8 +1259,11 @@ export async function createJsEngine({
   function handlePeerGone(pubKey) {
     const peerNodeKey = `js:${toHex(pubKey)}`;
     for (const s of sessions.values()) {
-      if (s.stream.peerNodeKey === peerNodeKey && !s.stream.usingDC && !s.stream.remoteFin) {
-        schedulePeerGoneFail(s.stream, "Peer disconnected");
+      if (s.stream.peerNodeKey !== peerNodeKey || s.stream.remoteFin || s.stream.closed) continue;
+      if (!s.stream.usingDC) {
+        schedulePeerGoneFail(s.stream, "Connection lost.");
+      } else {
+        s.stream.peerDerpGone = true;
       }
     }
   }
@@ -1363,6 +1402,18 @@ export async function createJsEngine({
     return derpMapCache;
   }
 
+  function notifyListenerDerpState(online) {
+    for (const s of sessions.values()) {
+      if (s.isDialer || s.stream.closed || s.stream.usingDC) continue;
+      if (online) {
+        setPeerState(s.stream.peerNodeKey, { state: "derp" });
+        s.stream.kickDerpRetries();
+      } else {
+        setPeerState(s.stream.peerNodeKey, { state: "connecting", detail: "reconnecting relay" });
+      }
+    }
+  }
+
   async function connectListenDerp(derpMapURL) {
     const map = await ensureDerpMap(derpMapURL);
     const regions = Object.values(map?.Regions || {});
@@ -1379,7 +1430,8 @@ export async function createJsEngine({
           onPeerGone: handlePeerGone,
           onClose: () => {
             if (!closed && listenDerp === client) {
-              void reconnectListener(derpMapURL, region);
+              notifyListenerDerpState(false);
+              void reconnectListener(derpMapURL, region, 0);
             }
           },
         });
@@ -1394,9 +1446,10 @@ export async function createJsEngine({
     throw lastError || new Error("Could not connect to any DERP relay");
   }
 
-  async function reconnectListener(derpMapURL, preferredRegion) {
+  async function reconnectListener(derpMapURL, preferredRegion, attempt = 0) {
     if (closed) return;
-    await new Promise((r) => setTimeout(r, 1500));
+    const delay = Math.min(2500, 400 * Math.pow(1.6, attempt));
+    await new Promise((r) => setTimeout(r, delay));
     if (closed) return;
     try {
       const client = new DerpClient(derpNodeUrl(preferredRegion), listenKeyPair, {
@@ -1404,15 +1457,17 @@ export async function createJsEngine({
         onPeerGone: handlePeerGone,
         onClose: () => {
           if (!closed && listenDerp === client) {
-            void reconnectListener(derpMapURL, preferredRegion);
+            notifyListenerDerpState(false);
+            void reconnectListener(derpMapURL, preferredRegion, 0);
           }
         },
       });
       await client.connect();
       listenDerp = client;
+      notifyListenerDerpState(true);
     } catch {
       if (!closed) {
-        void reconnectListener(derpMapURL, preferredRegion);
+        void reconnectListener(derpMapURL, preferredRegion, attempt + 1);
       }
     }
   }
@@ -1454,9 +1509,22 @@ export async function createJsEngine({
     return false;
   }
 
-  async function reconnectDialClient(regionId, region, prevClient) {
+  function notifyDialDerpState(regionId, online) {
+    for (const s of sessions.values()) {
+      if (s.dialRegionId !== regionId || s.stream.closed || s.stream.usingDC) continue;
+      if (online) {
+        setPeerState(s.stream.peerNodeKey, { state: "derp" });
+        s.stream.kickDerpRetries();
+      } else {
+        setPeerState(s.stream.peerNodeKey, { state: "connecting", detail: "reconnecting relay" });
+      }
+    }
+  }
+
+  async function reconnectDialClient(regionId, region, prevClient, attempt = 0) {
     if (closed || !hasActiveSessionForRegion(regionId)) return;
-    await new Promise((r) => setTimeout(r, 1500));
+    const delay = Math.min(2500, 400 * Math.pow(1.6, attempt));
+    await new Promise((r) => setTimeout(r, delay));
     if (closed || !hasActiveSessionForRegion(regionId)) return;
     if (dialClients.get(regionId)?.ready) return;
     try {
@@ -1465,10 +1533,12 @@ export async function createJsEngine({
       await next.connect(DERP_CONNECT_TIMEOUT_MS);
       if (closed || dialClients.get(regionId) !== next) {
         next.close();
+        return;
       }
+      notifyDialDerpState(regionId, true);
     } catch {
       if (!closed && hasActiveSessionForRegion(regionId)) {
-        void reconnectDialClient(regionId, region, prevClient);
+        void reconnectDialClient(regionId, region, prevClient, attempt + 1);
       }
     }
   }
@@ -1482,15 +1552,19 @@ export async function createJsEngine({
       onPeerGone: (pubKey) => {
         const peerNodeKey = `js:${toHex(pubKey)}`;
         for (const s of sessions.values()) {
-          if (s.stream.peerNodeKey === peerNodeKey && !s.stream.usingDC && !s.stream.remoteFin) {
-            schedulePeerGoneFail(s.stream, "Receiver is offline or closed the tab");
+          if (s.stream.peerNodeKey !== peerNodeKey || s.stream.remoteFin || s.stream.closed) continue;
+          if (!s.stream.usingDC) {
+            schedulePeerGoneFail(s.stream, "Connection lost.");
+          } else {
+            s.stream.peerDerpGone = true;
           }
         }
       },
       onClose: () => {
         if (dialClients.get(regionId) === client) {
           if (!closed && hasActiveSessionForRegion(regionId)) {
-            void reconnectDialClient(regionId, region, client);
+            notifyDialDerpState(regionId, false);
+            void reconnectDialClient(regionId, region, client, 0);
           } else {
             dialClients.delete(regionId);
           }
@@ -1706,6 +1780,9 @@ export async function createJsEngine({
         onData: sendData,
         onFallbackDerp: () => {
           if (!stream.closed) setPeerState(peerNodeKey, { state: "derp" });
+        },
+        onPeerDerpGoneFallback: () => {
+          schedulePeerGoneFail(stream, "Connection lost.");
         },
         onClose: () => {
           sessions.delete(sid);
