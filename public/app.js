@@ -2325,6 +2325,7 @@ class PairedSession {
       }
       const outItem = this.findOutgoingByTid(tid, fileId);
       if (outItem) {
+        outItem.gen = (outItem.gen || 0) + 1;
         outItem.sendDone = true;
         outItem.slab = null;
         outItem.prefetch = null;

@@ -920,7 +920,7 @@ class StreamConn {
         const copy = slice.slice();
         this.sendDerpReliable((seq) => this.sendDataRemote(seq, copy));
       }
-      this.sendCredit -= take;
+      if (!priority) this.sendCredit -= take;
       off += take;
     }
   }
@@ -1192,7 +1192,13 @@ export async function createJsEngine({
     }
   }
 
-  function removeLaneAliasesFor(primaryHex) {
+  function removeLaneAliasesFor(primaryHex, closingSid = null) {
+    const peerKey = `js:${primaryHex}`;
+    for (const [otherSid, other] of sessions) {
+      if (otherSid !== closingSid && other.stream.peerNodeKey === peerKey && !other.stream.closed) {
+        return;
+      }
+    }
     for (const [laneHex, owner] of laneAliases) {
       if (owner === primaryHex) laneAliases.delete(laneHex);
     }
@@ -1331,7 +1337,7 @@ export async function createJsEngine({
         if (target?.ready && !target.closed) {
           try { target.sendPacket(destPub, sealed); } catch {}
         }
-      });
+      }).catch(() => {});
       return;
     }
     const sealed = cipher.seal(plaintext);
@@ -1429,8 +1435,8 @@ export async function createJsEngine({
         },
         onClose: () => {
           closeTxLanes(txLanes);
-          removeLaneAliasesFor(primaryHex);
           sessions.delete(sid);
+          removeLaneAliasesFor(primaryHex, sid);
           removePeerIfIdle(peerNodeKey);
         },
       });
@@ -2095,8 +2101,8 @@ export async function createJsEngine({
         },
         onClose: () => {
           closeTxLanes(txLanes);
-          removeLaneAliasesFor(targetKey);
           sessions.delete(sid);
+          removeLaneAliasesFor(targetKey, sid);
           if (pairedCode) {
             const activeClient = dialClients.get(dialRegionId) || client;
             activeClient?._pairedCodes?.delete(pairedCode);
