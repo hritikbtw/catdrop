@@ -1,20 +1,21 @@
 // CPace-X25519-SHA512 password-authenticated key exchange (draft-irtf-cfrg-cpace)
-// + 1024-word human-readable pairing code generator for CatDrop's pure-JS engine.
+// + 2048-word human-readable pairing code generator for CatDrop's pure-JS engine.
 // Uses TweetNaCl's scalarMult, hash (SHA-512), randomBytes, and verify.
+
+import { concatBytes, enc, getNacl } from "./crypto";
+import type { KeyPair } from "./types";
 
 const P = (1n << 255n) - 19n;
 const A = 486662n;
 const P_MINUS_2 = P - 2n;
 const P_MINUS_1_HALF = (P - 1n) >> 1n;
 
-const enc = new TextEncoder();
-
-function mod(x) {
+function mod(x: bigint): bigint {
   const r = x % P;
   return r < 0n ? r + P : r;
 }
 
-function modPow(base, exp) {
+function modPow(base: bigint, exp: bigint): bigint {
   let result = 1n;
   let b = mod(base);
   let e = exp;
@@ -26,16 +27,16 @@ function modPow(base, exp) {
   return result;
 }
 
-function modInv(x) {
+function modInv(x: bigint): bigint {
   return modPow(x, P_MINUS_2);
 }
 
-function isSquare(x) {
+function isSquare(x: bigint): boolean {
   const v = mod(x);
   return v === 0n || modPow(v, P_MINUS_1_HALF) === 1n;
 }
 
-function bytesToBigIntLE(bytes) {
+function bytesToBigIntLE(bytes: Uint8Array): bigint {
   let out = 0n;
   for (let i = bytes.length - 1; i >= 0; i -= 1) {
     out = (out << 8n) | BigInt(bytes[i]);
@@ -43,7 +44,7 @@ function bytesToBigIntLE(bytes) {
   return out;
 }
 
-function bigIntToBytesLE(n, len = 32) {
+function bigIntToBytesLE(n: bigint, len = 32): Uint8Array {
   const out = new Uint8Array(len);
   let v = mod(n);
   for (let i = 0; i < len; i += 1) {
@@ -54,7 +55,7 @@ function bigIntToBytesLE(n, len = 32) {
 }
 
 // Elligator2 map to Curve25519 Montgomery u-coordinate (non-square Z = 2).
-function elligator2ToU(rBytes) {
+function elligator2ToU(rBytes: Uint8Array): Uint8Array {
   const r = mod(bytesToBigIntLE(rBytes.subarray(0, 32)) & ((1n << 255n) - 1n));
   const r2 = (r * r) % P;
   const denom = mod(1n + 2n * r2);
@@ -65,67 +66,68 @@ function elligator2ToU(rBytes) {
   return bigIntToBytesLE(u);
 }
 
-function concat(...parts) {
-  let len = 0;
-  for (const p of parts) len += p.length;
-  const out = new Uint8Array(len);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.length;
-  }
-  return out;
-}
-
-function isAllZero(bytes) {
+function isAllZero(bytes: Uint8Array): boolean {
   let acc = 0;
   for (let i = 0; i < bytes.length; i += 1) acc |= bytes[i];
   return acc === 0;
 }
 
-function lenPrefixed(bytes) {
+function lenPrefixed(bytes: Uint8Array): Uint8Array {
   const out = new Uint8Array(4 + bytes.length);
   new DataView(out.buffer).setUint32(0, bytes.length, false);
   out.set(bytes, 4);
   return out;
 }
 
-function getNacl() {
-  const nacl = globalThis.nacl;
-  if (!nacl?.scalarMult || !nacl?.hash || !nacl?.randomBytes || !nacl?.verify) {
-    throw new Error("Crypto library (tweetnacl) failed to load");
-  }
-  return nacl;
-}
-
-export function deriveCPaceGenerator(password, sidBytes, channelInfo = new Uint8Array(0)) {
+export function deriveCPaceGenerator(
+  password: string,
+  sidBytes: Uint8Array,
+  channelInfo: Uint8Array = new Uint8Array(0),
+): Uint8Array {
   const nacl = getNacl();
   const dsi = enc.encode("CPace255-catdrop-v1");
   const prs = enc.encode(normalizePairingCode(password));
-  const digest = nacl.hash(concat(
-    lenPrefixed(dsi),
-    lenPrefixed(prs),
-    lenPrefixed(sidBytes),
-    lenPrefixed(channelInfo),
-  ));
+  const digest = nacl.hash(
+    concatBytes(lenPrefixed(dsi), lenPrefixed(prs), lenPrefixed(sidBytes), lenPrefixed(channelInfo)),
+  );
   return elligator2ToU(digest);
 }
 
-function deriveSessionKeys(nacl, K, sidBytes, Ya, Yb) {
+interface SessionKeys {
+  isk: Uint8Array;
+  confirmS: Uint8Array;
+  confirmR: Uint8Array;
+}
+
+function deriveSessionKeys(
+  nacl: ReturnType<typeof getNacl>,
+  K: Uint8Array,
+  sidBytes: Uint8Array,
+  Ya: Uint8Array,
+  Yb: Uint8Array,
+): SessionKeys {
   const dsi = enc.encode("CPace255-catdrop-isk-v1");
-  const isk = nacl.hash(concat(
-    lenPrefixed(dsi),
-    lenPrefixed(sidBytes),
-    lenPrefixed(K),
-    lenPrefixed(Ya),
-    lenPrefixed(Yb),
-  )).subarray(0, 32);
-  const confirmS = nacl.hash(concat(enc.encode("confirm-sender:"), isk)).subarray(0, 32);
-  const confirmR = nacl.hash(concat(enc.encode("confirm-receiver:"), isk)).subarray(0, 32);
+  const isk = nacl
+    .hash(concatBytes(lenPrefixed(dsi), lenPrefixed(sidBytes), lenPrefixed(K), lenPrefixed(Ya), lenPrefixed(Yb)))
+    .subarray(0, 32);
+  const confirmS = nacl.hash(concatBytes(enc.encode("confirm-sender:"), isk)).subarray(0, 32);
+  const confirmR = nacl.hash(concatBytes(enc.encode("confirm-receiver:"), isk)).subarray(0, 32);
   return { isk, confirmS, confirmR };
 }
 
-export function cpaceStartSender(password, sidBytes, channelInfo = new Uint8Array(0)) {
+export interface CPaceSenderState {
+  publicMsg: Uint8Array;
+  finish(Yb: Uint8Array | null | undefined, remoteConfirmR: Uint8Array | null | undefined): {
+    isk: Uint8Array;
+    confirmS: Uint8Array;
+  } | null;
+}
+
+export function cpaceStartSender(
+  password: string,
+  sidBytes: Uint8Array,
+  channelInfo: Uint8Array = new Uint8Array(0),
+): CPaceSenderState {
   const nacl = getNacl();
   const G = deriveCPaceGenerator(password, sidBytes, channelInfo);
   const x = nacl.randomBytes(32);
@@ -145,7 +147,19 @@ export function cpaceStartSender(password, sidBytes, channelInfo = new Uint8Arra
   };
 }
 
-export function cpaceRespondReceiver(password, sidBytes, Ya, channelInfo = new Uint8Array(0)) {
+export interface CPaceReceiverState {
+  publicMsg: Uint8Array;
+  confirmR: Uint8Array;
+  isk: Uint8Array;
+  verifySender(remoteConfirmS: Uint8Array | null | undefined): boolean;
+}
+
+export function cpaceRespondReceiver(
+  password: string,
+  sidBytes: Uint8Array,
+  Ya: Uint8Array | null | undefined,
+  channelInfo: Uint8Array = new Uint8Array(0),
+): CPaceReceiverState | null {
   const nacl = getNacl();
   if (!Ya || Ya.length !== 32 || isAllZero(Ya)) return null;
   const G = deriveCPaceGenerator(password, sidBytes, channelInfo);
@@ -167,7 +181,7 @@ export function cpaceRespondReceiver(password, sidBytes, Ya, channelInfo = new U
 }
 
 // 2048 short, distinct, easy-to-spell English words (~33 bits for 3 words).
-export const WORDLIST = [
+export const WORDLIST: readonly string[] = [
   "able","acid","acorn","acre","adapt","added","admit","adopt","after","again",
   "agent","agree","ahead","aisle","alarm","alert","algae","alias","alike","alley",
   "allow","alloy","alone","along","aloud","alpha","alter","amber","amend","ample",
@@ -378,15 +392,15 @@ export const WORDLIST = [
 export const CODE_WORD_COUNT = 2048;
 const WORD_SET = new Set(WORDLIST.slice(0, CODE_WORD_COUNT));
 
-export function generatePairingCode() {
+export function generatePairingCode(): string {
   const nacl = getNacl();
   const pool = WORDLIST.slice(0, CODE_WORD_COUNT);
   const rand = nacl.randomBytes(6);
-  const pick = (offset) => pool[((rand[offset] << 8) | rand[offset + 1]) % pool.length];
+  const pick = (offset: number): string => pool[((rand[offset] << 8) | rand[offset + 1]) % pool.length];
   return `${pick(0)}-${pick(2)}-${pick(4)}`;
 }
 
-export function normalizePairingCode(raw) {
+export function normalizePairingCode(raw: unknown): string {
   return String(raw || "")
     .trim()
     .toLowerCase()
@@ -395,13 +409,16 @@ export function normalizePairingCode(raw) {
     .replace(/^-|-$/g, "");
 }
 
-export function isPairingCode(raw) {
+export function isPairingCode(raw: unknown): boolean {
   const norm = normalizePairingCode(raw);
   const parts = norm.split("-");
   return parts.length === 3 && parts.every((w) => WORD_SET.has(w));
 }
 
-export function derivePairingRendezvous(code, sortedRegionIds) {
+export function derivePairingRendezvous(
+  code: string,
+  sortedRegionIds: number[],
+): { regionId: number; rxKeyPair: KeyPair } {
   const nacl = getNacl();
   const norm = normalizePairingCode(code);
   const digest = nacl.hash(enc.encode(`catdrop-pake-v1:rx:${norm}`));

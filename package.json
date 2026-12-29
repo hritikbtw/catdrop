@@ -1,0 +1,29 @@
+{
+  "name": "catdrop",
+  "version": "1.0.0",
+  "description": "Browser-to-browser file sharing built on [tailcat](https://github.com/tailscale/tailcat), with WebRTC direct upgrades and DERP fallback. The whole site is static: no app backend, no accounts, no upload endpoint. It can be dropped on GitHub Pages as-is.",
+  "main": "index.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hritikbtw/catdrop.git"
+  },
+  "keywords": [],
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/hritikbtw/catdrop/issues"
+  },
+  "homepage": "https://github.com/hritikbtw/catdrop#readme",
+  "dependencies": {
+    "effect": "^4.2.1"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
+  }
+}
