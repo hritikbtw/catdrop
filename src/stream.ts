@@ -11,10 +11,12 @@ export const PKT_PAKE_OK = 0x07;
 
 export const SID_LEN = 16;
 export const DERP_CHUNK_SIZE = 31 * 1024;
+export const DERP_WINDOW_MIN = 4;
 export const DERP_WINDOW = 6;
 export const DERP_WINDOW_MAX = 100;
 export const DERP_OOO_MAX = 300;
 export const DERP_RETRY_MS = 450;
+export const DERP_RETRY_MIN_MS = 200;
 export const DERP_RETRY_MAX_MS = 4000;
 export const DERP_MAX_RETRIES = 12;
 export const DC_CHUNK_SIZE = 64 * 1024;
@@ -133,8 +135,42 @@ export class StreamConn implements TransportConn {
   private derpFinSeq: number | null = null;
   private derpAckTimer: ReturnType<typeof setTimeout> | null = null;
   private derpUnackedRecv = 0;
-  private derpSmRtt = 0;
+  private derpSrtt = 0;
+  private derpRttVar = 0;
+  private derpCwnd = DERP_WINDOW;
+  private derpSsthresh = DERP_WINDOW_MAX;
+  private derpLastCutAt = 0;
   private dcFrameBuf: Uint8Array<ArrayBuffer> | null = null;
+
+  getDerpStats(): { cwnd: number; ssthresh: number; srtt: number; rttVar: number; unacked: number } {
+    return {
+      cwnd: Math.floor(this.derpCwnd),
+      ssthresh: this.derpSsthresh,
+      srtt: Math.round(this.derpSrtt),
+      rttVar: Math.round(this.derpRttVar),
+      unacked: this.derpUnacked.size,
+    };
+  }
+
+  private getEffectiveDerpWindow(overrideMax: number | null = null): number {
+    if (overrideMax !== null) return overrideMax;
+    const laneCap = this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW;
+    return Math.max(DERP_WINDOW_MIN, Math.min(laneCap, Math.floor(this.derpCwnd)));
+  }
+
+  private computeDerpRto(): number {
+    if (this.derpSrtt <= 0) return DERP_RETRY_MS;
+    const raw = this.derpSrtt + Math.max(40, 4 * this.derpRttVar);
+    return Math.max(DERP_RETRY_MIN_MS, Math.min(2500, raw));
+  }
+
+  private noteDerpLoss(now: number): void {
+    const cooldown = Math.max(200, this.derpSrtt || DERP_RETRY_MS);
+    if (now - this.derpLastCutAt < cooldown) return;
+    this.derpLastCutAt = now;
+    this.derpSsthresh = Math.max(DERP_WINDOW_MIN, Math.floor(this.derpCwnd * 0.5));
+    this.derpCwnd = this.derpSsthresh;
+  }
 
   constructor(opts: StreamConnOptions) {
     this.idBytes = opts.idBytes;
@@ -286,8 +322,8 @@ export class StreamConn implements TransportConn {
         return;
       }
       const now = performance.now();
+      const base = this.computeDerpRto();
       for (const entry of this.derpUnacked.values()) {
-        const base = this.derpSmRtt > 0 ? Math.max(DERP_RETRY_MS, this.derpSmRtt * 2.5) : DERP_RETRY_MS;
         const wait = Math.min(DERP_RETRY_MAX_MS, base * Math.pow(1.4, entry.retries));
         if (now - entry.sentAt < wait) continue;
         if (entry.retries >= DERP_MAX_RETRIES) {
@@ -296,11 +332,12 @@ export class StreamConn implements TransportConn {
         }
         entry.retries += 1;
         entry.sentAt = now;
+        this.noteDerpLoss(now);
         try {
           entry.send();
         } catch {}
       }
-    }, 150);
+    }, 100);
   }
 
   kickDerpRetries(): void {
@@ -325,7 +362,7 @@ export class StreamConn implements TransportConn {
 
   private async waitForDerpWindow(maxWindow: number | null = null): Promise<void> {
     while (true) {
-      const limit = maxWindow ?? (this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW);
+      const limit = this.getEffectiveDerpWindow(maxWindow);
       if (this.derpUnacked.size < limit) break;
       if (this.closed) throw this.failError || new Error("Connection closed");
       await new Promise<void>((resolve, reject) => {
@@ -363,12 +400,25 @@ export class StreamConn implements TransportConn {
       const next = Number(msg.next);
       if (Number.isFinite(next) && next > 0) {
         const now = performance.now();
+        const laneCap = this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW;
         let freed = false;
         for (const [seq, entry] of Array.from(this.derpUnacked.entries())) {
           if (seq < next) {
             if (entry.retries === 0) {
               const sample = Math.max(10, Math.min(2000, now - entry.sentAt));
-              this.derpSmRtt = this.derpSmRtt > 0 ? this.derpSmRtt * 0.8 + sample * 0.2 : sample;
+              if (this.derpSrtt <= 0) {
+                this.derpSrtt = sample;
+                this.derpRttVar = sample * 0.5;
+              } else {
+                const diff = Math.abs(this.derpSrtt - sample);
+                this.derpRttVar = 0.75 * this.derpRttVar + 0.25 * diff;
+                this.derpSrtt = 0.875 * this.derpSrtt + 0.125 * sample;
+              }
+              if (this.derpCwnd < this.derpSsthresh) {
+                this.derpCwnd = Math.min(laneCap, this.derpCwnd + 1);
+              } else {
+                this.derpCwnd = Math.min(laneCap, this.derpCwnd + 1 / Math.max(1, this.derpCwnd));
+              }
             }
             this.derpUnacked.delete(seq);
             freed = true;
@@ -542,7 +592,7 @@ export class StreamConn implements TransportConn {
       }
       if (!sentViaDC) {
         this.onEnsureDerpLanes?.();
-        const baseWin = this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW;
+        const baseWin = this.getEffectiveDerpWindow();
         await this.waitForDerpWindow(priority ? baseWin + 10 : baseWin);
         if (this.closed) throw this.failError || new Error("Connection closed");
         const copy = slice.slice();
