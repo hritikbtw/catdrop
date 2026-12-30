@@ -2,7 +2,7 @@
 // Uses Tailscale's public DERP WebSocket relays for E2E-encrypted signaling
 // and relay fallback, with native browser WebRTC DataChannels for direct P2P.
 
-import { Effect } from "effect";
+import { Effect, Fiber } from "effect";
 import {
   cpaceRespondReceiver,
   cpaceStartSender,
@@ -181,6 +181,38 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
   const peerCiphers = new Map<string, CipherEntry>();
   const laneAliases = new Map<string, string>();
   const dialClients = new Map<number, DialDerpClient>();
+  const reconnectFibers = new Map<string, Fiber.Fiber<void, never>>();
+
+  function cancelReconnect(key: string): void {
+    const fiber = reconnectFibers.get(key);
+    if (!fiber) return;
+    reconnectFibers.delete(key);
+    Effect.runFork(Fiber.interrupt(fiber));
+  }
+
+  function cancelAllReconnects(): void {
+    for (const key of Array.from(reconnectFibers.keys())) {
+      cancelReconnect(key);
+    }
+  }
+
+  function scheduleReconnect(key: string, delayMs: number, task: () => Promise<void>): void {
+    if (closed) return;
+    cancelReconnect(key);
+    let self: Fiber.Fiber<void, never> | null = null;
+    const eff = Effect.sleep(delayMs).pipe(
+      Effect.flatMap(() => (closed ? Effect.void : Effect.promise(() => task().catch(() => {})))),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (self && reconnectFibers.get(key) === self) {
+            reconnectFibers.delete(key);
+          }
+        }),
+      ),
+    );
+    self = Effect.runFork(eff);
+    reconnectFibers.set(key, self);
+  }
 
   const onResumeNudge = () => {
     if (closed) return;
@@ -379,11 +411,21 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     onRestart?: () => void,
   ): void {
     let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    let triedRestart = false;
     const clearGrace = () => {
       if (graceTimer) {
         clearTimeout(graceTimer);
         graceTimer = null;
       }
+    };
+    const startGrace = () => {
+      if (graceTimer) return;
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (!stream.closed && stream.usingDC && stream.pc === pc && pc.connectionState !== "connected") {
+          stream.fallbackToDerp(true);
+        }
+      }, ICE_RESTART_GRACE_MS);
     };
     pc.onconnectionstatechange = () => {
       if (stream.closed || stream.pc !== pc) {
@@ -397,6 +439,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       }
       if (st === "connected") {
         clearGrace();
+        triedRestart = false;
         stream.setDcRestarting(false);
         void readPeerStats(pc, peerNodeKey).then((stats) => {
           if (stats && !stream.closed && stream.usingDC && stream.pc === pc) {
@@ -406,15 +449,18 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       } else if (st === "disconnected") {
         setPeerState(peerNodeKey, { state: "connecting" });
         onRestart?.();
-        if (!graceTimer) {
-          graceTimer = setTimeout(() => {
-            graceTimer = null;
-            if (!stream.closed && stream.usingDC && stream.pc === pc && pc.connectionState !== "connected") {
-              stream.fallbackToDerp(true);
-            }
-          }, ICE_RESTART_GRACE_MS);
+        startGrace();
+      } else if (st === "failed") {
+        if (onRestart && !triedRestart) {
+          triedRestart = true;
+          setPeerState(peerNodeKey, { state: "connecting" });
+          onRestart();
+          startGrace();
+        } else {
+          clearGrace();
+          stream.fallbackToDerp(true);
         }
-      } else if (st === "failed" || st === "closed") {
+      } else if (st === "closed") {
         clearGrace();
         stream.fallbackToDerp(true);
       }
@@ -817,6 +863,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     pakePending.clear();
     pakeCiphers.clear();
     pakeFailures = 0;
+    cancelReconnect("pake");
     if (prev) {
       try {
         prev.close();
@@ -837,9 +884,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       onPeerGone: handlePeerGone,
       onClose: () => {
         if (!closed && seq === pakeSeq && pakeDerp === client) {
-          setTimeout(() => {
-            if (!closed && seq === pakeSeq) void reconnectPake(seq, region, rxKeyPair);
-          }, 1500);
+          scheduleReconnect("pake", 1500, () => reconnectPake(seq, region, rxKeyPair));
         }
       },
     });
@@ -866,9 +911,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         onPeerGone: handlePeerGone,
         onClose: () => {
           if (!closed && seq === pakeSeq && pakeDerp === client) {
-            setTimeout(() => {
-              if (!closed && seq === pakeSeq) void reconnectPake(seq, region, rxKeyPair);
-            }, 2500);
+            scheduleReconnect("pake", 2500, () => reconnectPake(seq, region, rxKeyPair));
           }
         },
       });
@@ -880,9 +923,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       pakeDerp = client;
     } catch {
       if (!closed && seq === pakeSeq) {
-        setTimeout(() => {
-          if (!closed && seq === pakeSeq) void reconnectPake(seq, region, rxKeyPair);
-        }, 3000);
+        scheduleReconnect("pake", 3000, () => reconnectPake(seq, region, rxKeyPair));
       }
     }
   }
@@ -914,7 +955,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         onClose: () => {
           if (!closed && listenDerp === client) {
             notifyListenerDerpState(false);
-            void reconnectListener(derpMapURL, region, 0);
+            scheduleReconnect("listener", 400, () => reconnectListener(derpMapURL, region, 0));
           }
         },
       });
@@ -953,14 +994,12 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         } catch {}
       }
     }
+    cancelReconnect("listener");
     listenRegion = winner.region;
     listenDerp = winner.client;
   }
 
   async function reconnectListener(derpMapURL: string, preferredRegion: DerpRegion, attempt = 0): Promise<void> {
-    if (closed) return;
-    const delay = Math.min(2500, 400 * Math.pow(1.6, attempt));
-    await new Promise((r) => setTimeout(r, delay));
     if (closed) return;
     try {
       const client = new DerpClient(derpNodeUrl(preferredRegion), listenKeyPair, {
@@ -971,16 +1010,21 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         onClose: () => {
           if (!closed && listenDerp === client) {
             notifyListenerDerpState(false);
-            void reconnectListener(derpMapURL, preferredRegion, 0);
+            scheduleReconnect("listener", 400, () => reconnectListener(derpMapURL, preferredRegion, 0));
           }
         },
       });
       await client.connect();
+      if (closed) {
+        client.close();
+        return;
+      }
       listenDerp = client;
       notifyListenerDerpState(true);
     } catch {
       if (!closed) {
-        void reconnectListener(derpMapURL, preferredRegion, attempt + 1);
+        const delay = Math.min(2500, 400 * Math.pow(1.6, attempt + 1));
+        scheduleReconnect("listener", delay, () => reconnectListener(derpMapURL, preferredRegion, attempt + 1));
       }
     }
   }
@@ -1058,9 +1102,6 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     attempt = 0,
   ): Promise<void> {
     if (closed || !hasActiveSessionForRegion(regionId)) return;
-    const delay = Math.min(2500, 400 * Math.pow(1.6, attempt));
-    await new Promise((r) => setTimeout(r, delay));
-    if (closed || !hasActiveSessionForRegion(regionId)) return;
     if (dialClients.get(regionId)?.ready) return;
     try {
       const next = makeDialClientInstance(regionId, region, prevClient.keyPair, prevClient);
@@ -1073,7 +1114,8 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       notifyDialDerpState(regionId, true);
     } catch {
       if (!closed && hasActiveSessionForRegion(regionId)) {
-        void reconnectDialClient(regionId, region, prevClient, attempt + 1);
+        const delay = Math.min(2500, 400 * Math.pow(1.6, attempt + 1));
+        scheduleReconnect(`dial:${regionId}`, delay, () => reconnectDialClient(regionId, region, prevClient, attempt + 1));
       }
     }
   }
@@ -1096,8 +1138,9 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         if (dialClients.get(regionId) === client) {
           if (!closed && hasActiveSessionForRegion(regionId)) {
             notifyDialDerpState(regionId, false);
-            void reconnectDialClient(regionId, region, client, 0);
+            scheduleReconnect(`dial:${regionId}`, 400, () => reconnectDialClient(regionId, region, client, 0));
           } else {
+            cancelReconnect(`dial:${regionId}`);
             dialClients.delete(regionId);
           }
         }
@@ -1502,6 +1545,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     close() {
       closed = true;
       pakeSeq += 1;
+      cancelAllReconnects();
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onResumeNudge);
       }
