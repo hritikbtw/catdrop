@@ -63,6 +63,7 @@ export { isJsAddress, isPairingCode, normalizePairingCode };
 const PAKE_TIMEOUT_MS = 12_000;
 const PAKE_MAX_FAILURES = 3;
 const DERP_TX_LANES = 7;
+const DERP_LANE_TIMEOUT_MS = 3500;
 const WEBRTC_WAIT_MS = 6500;
 const ICE_RESTART_GRACE_MS = 8000;
 const PEER_GONE_GRACE_MS = 25_000;
@@ -79,6 +80,8 @@ interface TxLanes {
   state: TxLaneState;
   gcm: boolean;
   rr: number;
+  lastOfferAt: number;
+  offeredGcm: boolean;
 }
 
 interface CipherEntry {
@@ -239,13 +242,15 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
   }
 
   function makeTxLanes(): TxLanes {
-    return { clients: [], state: "idle", gcm: false, rr: 0 };
+    return { clients: [], state: "idle", gcm: false, rr: 0, lastOfferAt: 0, offeredGcm: false };
   }
 
   function closeTxLanes(txLanes: TxLanes | null | undefined): void {
     if (!txLanes) return;
     txLanes.state = "idle";
     txLanes.gcm = false;
+    txLanes.lastOfferAt = 0;
+    txLanes.offeredGcm = false;
     for (const c of txLanes.clients) {
       try {
         c.close();
@@ -299,7 +304,17 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         txLanes.clients.splice(i, 1);
       }
     }
-    if (txLanes.clients.length > 0) return;
+    if (txLanes.clients.length > 0) {
+      // Retry fire-and-forget derp-lanes offer if the ack was dropped on a lossy relay.
+      if (txLanes.state === "negotiating" && performance.now() - txLanes.lastOfferAt > 2000) {
+        txLanes.lastOfferAt = performance.now();
+        const keys = txLanes.clients.map((c) => toHex(c.keyPair.publicKey));
+        try {
+          session.sendCtrl({ type: "derp-lanes", keys, gcm: txLanes.offeredGcm });
+        } catch {}
+      }
+      return;
+    }
     if (closed || session.stream.closed || session.stream.usingDC) return;
     const url = getUrl();
     if (!url) return;
@@ -308,7 +323,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     const laneEffects = Array.from({ length: DERP_TX_LANES }, () =>
       Effect.gen(function* () {
         const lane = new DerpClient(url, nacl.box.keyPair(), {});
-        const ok = yield* lane.connectEffect(DERP_CONNECT_TIMEOUT_MS).pipe(
+        const ok = yield* lane.connectEffect(DERP_LANE_TIMEOUT_MS).pipe(
           Effect.as(lane),
           Effect.catch(() => {
             try {
@@ -344,9 +359,11 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       txLanes.clients.push(...alive);
       txLanes.state = "negotiating";
       txLanes.gcm = false;
+      txLanes.offeredGcm = Boolean(gcmOk);
+      txLanes.lastOfferAt = performance.now();
       const keys = alive.map((c) => toHex(c.keyPair.publicKey));
       try {
-        session.sendCtrl({ type: "derp-lanes", keys, gcm: Boolean(gcmOk) });
+        session.sendCtrl({ type: "derp-lanes", keys, gcm: txLanes.offeredGcm });
       } catch {}
     });
   }
@@ -681,6 +698,12 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     stream.clearPeerGoneTimer();
 
     if (msg.type === "derp-lanes") {
+      // Peer locked onto DERP (e.g. WebRTC wait timed out) — sync listener UI & warm our TX lanes too.
+      if (!stream.usingDC && stream.pc) {
+        stream.fallbackToDerp(false);
+        setPeerState(peerNodeKey, { state: "derp" });
+      }
+      ensureTxLanes(session, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
       registerLaneAliases(primaryHex, msg.keys);
       const gcmOk = msg.gcm ? await session.cipher.initGcm() : false;
       try {
@@ -881,7 +904,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     const map = await ensureDerpMap(savedDerpMapURL);
     const ids = sortedRegionIds(map);
     if (!ids.length) throw new Error("DERP map has no regions");
-    const nextCode = generatePairingCode();
+    const nextCode = generatePairingCode(listenRegion?.RegionID, ids);
     const { regionId, rxKeyPair } = derivePairingRendezvous(nextCode, ids);
     const region = map.Regions?.[String(regionId)];
     if (!region) throw new Error(`Unknown relay region ${regionId}`);
@@ -1064,6 +1087,14 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       if (msg.restart && session.onRestartAnswer) void session.onRestartAnswer(sdp);
       else if (session.onAnswer) void session.onAnswer(sdp);
     } else if (msg.type === "derp-lanes") {
+      // Sync dialer UI if listener already committed to DERP.
+      if (!session.stream.usingDC && session.stream.pc) {
+        session.stream.fallbackToDerp(false);
+        setPeerState(session.stream.peerNodeKey, { state: "derp" });
+      }
+      if (session.dialRegionId !== undefined) {
+        ensureTxLanes(session, () => dialClients.get(session.dialRegionId!)?.url || null);
+      }
       const peerHex = toHex(session.peerPub);
       registerLaneAliases(peerHex, msg.keys);
       const gcmOk = msg.gcm ? await session.cipher.initGcm() : false;

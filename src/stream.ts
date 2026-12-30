@@ -11,12 +11,11 @@ export const PKT_PAKE_OK = 0x07;
 
 export const SID_LEN = 16;
 export const DERP_CHUNK_SIZE = 31 * 1024;
-export const DERP_WINDOW_MIN = 4;
 export const DERP_WINDOW = 6;
 export const DERP_WINDOW_MAX = 100;
 export const DERP_OOO_MAX = 300;
-export const DERP_RETRY_MS = 450;
-export const DERP_RETRY_MIN_MS = 200;
+export const DERP_RETRY_MS = 650;
+export const DERP_RETRY_MIN_MS = 350;
 export const DERP_RETRY_MAX_MS = 4000;
 export const DERP_MAX_RETRIES = 12;
 export const DC_CHUNK_SIZE = 64 * 1024;
@@ -137,46 +136,26 @@ export class StreamConn implements TransportConn {
   private derpUnackedRecv = 0;
   private derpSrtt = 0;
   private derpRttVar = 0;
-  private derpCwnd = DERP_WINDOW;
-  private derpSsthresh = DERP_WINDOW_MAX;
-  private derpLastCutAt = 0;
   private dcFrameBuf: Uint8Array<ArrayBuffer> | null = null;
 
-  getDerpStats(): { cwnd: number; ssthresh: number; srtt: number; rttVar: number; unacked: number } {
+  getDerpStats(): { window: number; srtt: number; rttVar: number; unacked: number } {
     return {
-      cwnd: Math.floor(this.derpCwnd),
-      ssthresh: this.derpSsthresh,
+      window: this.getEffectiveDerpWindow(),
       srtt: Math.round(this.derpSrtt),
       rttVar: Math.round(this.derpRttVar),
       unacked: this.derpUnacked.size,
     };
   }
 
-  private getDerpFloor(laneCap: number): number {
-    return Math.max(DERP_WINDOW_MIN, Math.floor(laneCap * 0.25));
-  }
-
   private getEffectiveDerpWindow(overrideMax: number | null = null): number {
     if (overrideMax !== null) return overrideMax;
-    const laneCap = this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW;
-    const floor = this.getDerpFloor(laneCap);
-    return Math.max(floor, Math.min(laneCap, Math.floor(this.derpCwnd)));
+    return this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW;
   }
 
   private computeDerpRto(): number {
     if (this.derpSrtt <= 0) return DERP_RETRY_MS;
-    const raw = this.derpSrtt + Math.max(40, 4 * this.derpRttVar);
+    const raw = this.derpSrtt + Math.max(80, 4 * this.derpRttVar);
     return Math.max(DERP_RETRY_MIN_MS, Math.min(1500, raw));
-  }
-
-  private noteDerpLoss(now: number): void {
-    const cooldown = Math.max(200, this.derpSrtt || DERP_RETRY_MS);
-    if (now - this.derpLastCutAt < cooldown) return;
-    this.derpLastCutAt = now;
-    const laneCap = this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW;
-    const floor = this.getDerpFloor(laneCap);
-    this.derpSsthresh = Math.max(floor, Math.floor(this.derpCwnd * 0.7));
-    this.derpCwnd = Math.max(floor, this.derpSsthresh);
   }
 
   constructor(opts: StreamConnOptions) {
@@ -339,7 +318,6 @@ export class StreamConn implements TransportConn {
         }
         entry.retries += 1;
         entry.sentAt = now;
-        this.noteDerpLoss(now);
         try {
           entry.send();
         } catch {}
@@ -407,7 +385,6 @@ export class StreamConn implements TransportConn {
       const next = Number(msg.next);
       if (Number.isFinite(next) && next > 0) {
         const now = performance.now();
-        const laneCap = this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW;
         let freed = false;
         for (const [seq, entry] of Array.from(this.derpUnacked.entries())) {
           if (seq < next) {
@@ -420,11 +397,6 @@ export class StreamConn implements TransportConn {
                 const diff = Math.abs(this.derpSrtt - sample);
                 this.derpRttVar = 0.75 * this.derpRttVar + 0.25 * diff;
                 this.derpSrtt = 0.875 * this.derpSrtt + 0.125 * sample;
-              }
-              if (this.derpCwnd < this.derpSsthresh) {
-                this.derpCwnd = Math.min(laneCap, this.derpCwnd + 1);
-              } else {
-                this.derpCwnd = Math.min(laneCap, this.derpCwnd + 1 / Math.max(1, this.derpCwnd));
               }
             }
             this.derpUnacked.delete(seq);

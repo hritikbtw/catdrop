@@ -392,12 +392,23 @@ export const WORDLIST: readonly string[] = [
 export const CODE_WORD_COUNT = 2048;
 const WORD_SET = new Set(WORDLIST.slice(0, CODE_WORD_COUNT));
 
-export function generatePairingCode(): string {
+export function generatePairingCode(preferredRegionId?: number, sortedRegionIds?: number[]): string {
   const nacl = getNacl();
   const pool = WORDLIST.slice(0, CODE_WORD_COUNT);
-  const rand = nacl.randomBytes(6);
-  const pick = (offset: number): string => pool[((rand[offset] << 8) | rand[offset + 1]) % pool.length];
-  return `${pick(0)}-${pick(2)}-${pick(4)}`;
+  const pickCode = (): string => {
+    const rand = nacl.randomBytes(6);
+    const pick = (offset: number): string => pool[((rand[offset] << 8) | rand[offset + 1]) % pool.length];
+    return `${pick(0)}-${pick(2)}-${pick(4)}`;
+  };
+  if (preferredRegionId && sortedRegionIds?.length && sortedRegionIds.includes(preferredRegionId)) {
+    for (let i = 0; i < 64; i += 1) {
+      const candidate = pickCode();
+      const digest = nacl.hash(enc.encode(`catdrop-pake-v1:rx:${candidate}`));
+      const regionHash = digest[32] | (digest[33] << 8);
+      if (sortedRegionIds[regionHash % sortedRegionIds.length] === preferredRegionId) return candidate;
+    }
+  }
+  return pickCode();
 }
 
 export function normalizePairingCode(raw: unknown): string {
