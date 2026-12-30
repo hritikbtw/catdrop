@@ -333,6 +333,10 @@ body.in-session {
   color: var(--border-strong);
 }
 
+.status[data-state="idle"] {
+  display: none;
+}
+
 .status[data-state="direct"] .status-dot {
   background: var(--ok);
 }
@@ -1629,10 +1633,13 @@ button.file-thumb:hover {
   cursor: pointer;
 }
 
+.toggle-row + .toggle-row {
+  margin-top: 14px;
+}
+
 .engine-row {
   cursor: default;
   padding-bottom: 14px;
-  margin-bottom: 14px;
   border-bottom: 1px solid var(--border);
 }
 

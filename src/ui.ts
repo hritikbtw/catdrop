@@ -62,7 +62,6 @@ export function getUiRefs() {
     qrCode: el<HTMLDivElement>("qr-code"),
     peerInput: el<HTMLInputElement>("peer-input"),
     connectBtn: el<HTMLButtonElement>("connect-btn"),
-    connectHint: el<HTMLParagraphElement>("connect-hint"),
     scanBtn: el<HTMLButtonElement>("scan-btn"),
     scanDialog: el<HTMLDialogElement>("scan-dialog"),
     scanVideo: el<HTMLVideoElement>("scan-video"),

@@ -56,7 +56,6 @@
       <section class="pane pane-share" aria-labelledby="share-title">
         <div class="pane-head">
           <h1 id="share-title">Share</h1>
-          <span class="pane-meta">Waiting for peer</span>
         </div>
 
         <div class="engine-notice" id="engine-notice">
@@ -82,7 +81,6 @@
           <div class="qr-inline">
             <div class="qr-frame" id="qr-code"></div>
             <div class="qr-side">
-              <p class="qr-hint">Scan to pair automatically, or share the link.</p>
               <div class="action-row">
                 <button type="button" class="btn btn-sm" id="copy-link">
                   <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17H7A5 5 0 0 1 7 7h2M15 7h2a5 5 0 1 1 0 10h-2M8 12h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
@@ -112,7 +110,6 @@
       <section class="pane pane-join" aria-labelledby="join-title">
         <div class="pane-head">
           <h1 id="join-title">Join</h1>
-          <span class="pane-meta">Two-way session</span>
         </div>
 
         <label class="field-label" for="peer-input">Peer code, address, or link</label>
@@ -127,7 +124,6 @@
         <div class="connect-action">
           <button type="button" class="btn btn-primary btn-full" id="connect-btn" disabled>Connect</button>
         </div>
-        <p class="connect-hint" id="connect-hint">Once paired, both devices can chat and share files freely over the same encrypted connection.</p>
       </section>
     </main>
 
@@ -140,7 +136,6 @@
       <div class="drop-overlay" id="drop-overlay" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0-5 5m5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <strong>Drop files to send</strong>
-        <span>They'll appear right in the chat</span>
       </div>
 
       <div class="disconnected-bar" id="disconnected-bar" hidden>
@@ -176,7 +171,7 @@
     </main>
 
     <footer class="footer" id="footer">
-      <span id="engine-footnote">Pure JS · WebRTC DTLS + NaCl/CPace over public tailcat.dev DERP relays. Ephemeral, no backend.</span>
+      <span id="engine-footnote">End-to-end encrypted. No account, no server storage.</span>
       <span class="footer-links">
         <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a>
         <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>
@@ -195,18 +190,18 @@
       <div class="toggle-row engine-row">
         <span class="toggle-text">
           <strong>Engine</strong>
-          <span class="toggle-desc" id="engine-desc">Pure JS · WebRTC + DERP relay (no WASM download)</span>
+          <span class="toggle-desc" id="engine-desc">Browser-to-browser (default)</span>
         </span>
         <div class="segmented" role="group" aria-label="Transport engine">
-          <button type="button" class="seg-btn" id="engine-js" data-engine="js" aria-pressed="true">Fast (JS)</button>
-          <button type="button" class="seg-btn" id="engine-wasm" data-engine="wasm" aria-pressed="false">Tailcat (WASM)</button>
+          <button type="button" class="seg-btn" id="engine-js" data-engine="js" aria-pressed="true">JS</button>
+          <button type="button" class="seg-btn" id="engine-wasm" data-engine="wasm" aria-pressed="false">Tailcat</button>
         </div>
       </div>
 
       <label class="toggle-row" for="webrtc-toggle">
         <span class="toggle-text">
           <strong>Direct P2P (WebRTC)</strong>
-          <span class="toggle-desc" id="webrtc-note">Uses STUN inside the encrypted tunnel, with DERP fallback.</span>
+          <span class="toggle-desc" id="webrtc-note">Connect directly when possible; fall back to relay.</span>
         </span>
         <span class="switch">
           <input type="checkbox" id="webrtc-toggle" checked>
@@ -217,7 +212,7 @@
       <label class="toggle-row" for="save-picker-toggle" id="save-picker-row" hidden>
         <span class="toggle-text">
           <strong>Choose save location</strong>
-          <span class="toggle-desc">Ask where to save each file (bypasses browser Downloads).</span>
+          <span class="toggle-desc">Ask where to save each file.</span>
         </span>
         <span class="switch">
           <input type="checkbox" id="save-picker-toggle">
@@ -228,7 +223,7 @@
       <div class="settings-pair" id="settings-pair" hidden>
         <div class="settings-pair-head">
           <strong>Rejoin or share</strong>
-          <span class="toggle-desc" id="settings-pair-hint">Scan to continue this chat on another tab or device.</span>
+          <span class="toggle-desc" id="settings-pair-hint">Rejoin on another tab or device.</span>
         </div>
         <div class="code-row" id="settings-code-block" hidden>
           <button type="button" class="pairing-code" id="settings-pairing-code" title="Click to copy pairing code">…</button>
@@ -258,12 +253,11 @@
         <div><dt>Peer</dt><dd><code id="detail-peer">-</code></dd></div>
         <div><dt>Relay</dt><dd id="detail-region">-</dd></div>
         <div class="span-full"><dt>Transport</dt><dd id="detail-transport">-</dd></div>
-        <div><dt>DERP map</dt><dd><code>derpmap.json</code></dd></div>
         <div class="span-full"><dt>Node key</dt><dd><code id="detail-node">-</code></dd></div>
       </dl>
 
       <p class="fine-print">
-        Bootstraps via public <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a> DERP relays (<code>tailcat.dev</code>) and upgrades via <code>stun.l.google.com</code> (no TURN). Static site, no backend, no storage; reloading invalidates your code/address. Powered by WebRTC + <a href="https://github.com/tailfile/tailcat-wasm" target="_blank" rel="noreferrer">tailcat-wasm</a> · <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>.
+        Relayed via <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a> and <a href="https://github.com/tailfile/tailcat-wasm" target="_blank" rel="noreferrer">tailcat-wasm</a> · <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>.
       </p>
     </div>
   </dialog>

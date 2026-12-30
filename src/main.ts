@@ -214,6 +214,7 @@ function clearAlert(): void {
 
 function setPath(state: string, label: string, detail?: string): void {
   ui.pathStatus.dataset.state = state;
+  ui.pathStatus.hidden = state === "idle";
   ui.pathLabel.textContent = label;
   ui.pathDetail.textContent = detail || "";
 }
@@ -359,11 +360,11 @@ function updateEngineUI(): void {
   ui.engineJsBtn.disabled = isConnecting() || Boolean(getSession());
   ui.engineWasmBtn.disabled = isConnecting() || Boolean(getSession());
   ui.engineDesc.textContent = isWasm
-    ? "Full WireGuard + tailcat CLI interop (~6.1 MB WASM)"
-    : "Pure JS · WebRTC + DERP relay (no WASM download)";
+    ? "Tailcat CLI interop (~6.1 MB)"
+    : "Browser-to-browser (default)";
   ui.engineFootnote.textContent = isWasm
-    ? "Alpha — experimental tailcat-wasm WebRTC transport, not security-reviewed. Do not send sensitive data."
-    : "Pure JS · WebRTC DTLS + NaCl/CPace over public tailcat.dev DERP relays. Ephemeral, no backend.";
+    ? "Experimental tailcat-wasm mode. Not security-reviewed."
+    : "End-to-end encrypted. No account, no server storage.";
 }
 
 function updateConnectButton(): void {
@@ -1600,9 +1601,8 @@ function syncSettingsPair(): void {
   ui.settingsCodeBlock.hidden = !code;
   if (code) ui.settingsPairingCode.textContent = code;
   const inChat = Boolean(getSession() || (isSessionEnded() && timeline.length > 0));
-  ui.settingsPairHint.textContent = inChat
-    ? "Scan the QR or open the link to continue this chat on a new tab or device."
-    : "Scan the QR or share this code to pair.";
+  ui.settingsPairHint.textContent = inChat ? "Rejoin on another tab or device." : "";
+  ui.settingsPairHint.hidden = !inChat;
   if (ui.settingsDialog.open) {
     renderQrSvg(ui.settingsQrCode, settingsInviteLink());
   }
@@ -1639,7 +1639,7 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
 
   webRTCEnabled = ui.webrtcToggle.checked;
   ui.webrtcNote.textContent = webRTCEnabled
-    ? "Uses STUN inside the encrypted tunnel, with DERP fallback."
+    ? "Connect directly when possible; fall back to relay."
     : "Disabled. All traffic relays through DERP.";
   renderTransport();
 
@@ -2080,7 +2080,7 @@ ui.engineWasmBtn.addEventListener("click", () => {
 ui.webrtcToggle.addEventListener("change", () => {
   webRTCEnabled = ui.webrtcToggle.checked;
   ui.webrtcNote.textContent = webRTCEnabled
-    ? "Uses STUN inside the encrypted tunnel, with DERP fallback."
+    ? "Connect directly when possible; fall back to relay."
     : "Disabled. All traffic relays through DERP.";
   runtime?.setWebRTCEnabled(webRTCEnabled);
   renderTransport();
