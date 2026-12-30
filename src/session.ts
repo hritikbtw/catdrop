@@ -42,6 +42,7 @@ import {
   WRITE_BATCH_BYTES,
 } from "./protocol";
 import { isJsAddress } from "./crypto";
+import { FAST_HASH_MAX_BYTES, SHA256_RE, sha256Hex } from "./sha256";
 import { generateThumbnail, triggerDownload } from "./ui";
 import type {
   IncomingTransfer,
@@ -331,6 +332,7 @@ export class PairedSession {
             tid: item.tid,
           };
           if (item.thumb) meta.thumb = item.thumb;
+          if (item.sha256) meta.sha256 = item.sha256;
           void this.sendFrame(F_OFFER, item.fileId, encoder.encode(JSON.stringify(meta))).catch(() => {});
         } else if (item.state === "paused" && item.file) {
           this.outgoing.set(item.fileId, item);
@@ -920,6 +922,9 @@ export class PairedSession {
           if (clash && clash !== existing) return;
           if (existing.fileId !== fileId) this.incoming.delete(existing.fileId);
           existing.fileId = fileId;
+          if (!existing.sha256 && typeof meta.sha256 === "string" && SHA256_RE.test(meta.sha256)) {
+            existing.sha256 = meta.sha256;
+          }
           this.incoming.set(fileId, existing);
           this.host.updateTransferItem(existing);
         }
@@ -946,6 +951,7 @@ export class PairedSession {
         stagedBytes: 0,
         rate: 0,
         elapsedMs: 0,
+        sha256: typeof meta.sha256 === "string" && SHA256_RE.test(meta.sha256) ? meta.sha256 : null,
         error: null,
         pauseReason: "",
         manualPause: false,
@@ -1187,8 +1193,35 @@ export class PairedSession {
         info = JSON.parse(decoder.decode(payload)) as Record<string, unknown>;
       } catch {}
       const item = this.findOutgoingByTid(typeof info?.tid === "string" ? info.tid : null, fileId);
-      if (!item || item.state === "done" || item.state === "rejected") return;
+      if (!item || item.state === "done" || item.state === "rejected" || item.state === "finishing") return;
+      item.gen = (item.gen || 0) + 1;
+      item.sendDone = true;
+      item.slab = null;
+      item.prefetch = null;
       if (info?.ok && info.bytes === item.size) {
+        const peerHash = typeof info.sha256 === "string" && SHA256_RE.test(info.sha256) ? info.sha256 : null;
+        if (peerHash) {
+          let expected = item.sha256 || null;
+          if (!expected && item.file) {
+            item.state = "finishing";
+            this.host.updateTransferItem(item);
+            try {
+              expected = await sha256Hex(item.file);
+              item.sha256 = expected;
+            } catch {}
+            if (this.closed || item.state !== "finishing") return;
+          }
+          if (expected && expected !== peerHash) {
+            item.state = "error";
+            item.error = "Integrity check failed (SHA-256 mismatch)";
+            this.host.updateTransferItem(item);
+            this.outgoing.delete(item.fileId);
+            return;
+          }
+          if (expected && expected === peerHash) {
+            item.verified = true;
+          }
+        }
         item.state = "done";
         item.transferred = item.size;
         item.ackBytes = item.size;
@@ -1197,10 +1230,6 @@ export class PairedSession {
         item.state = "error";
         item.error = typeof info?.error === "string" ? info.error : "Peer failed to save file";
       }
-      item.gen = (item.gen || 0) + 1;
-      item.sendDone = true;
-      item.slab = null;
-      item.prefetch = null;
       this.host.updateTransferItem(item);
       this.outgoing.delete(item.fileId);
       return;
@@ -1300,11 +1329,16 @@ export class PairedSession {
     this.outgoing.set(fileId, item);
     this.host.addTransferRow(item);
     try {
-      const thumb = await generateThumbnail(file);
+      const [thumb, digest] = await Promise.all([
+        generateThumbnail(file),
+        file.size <= FAST_HASH_MAX_BYTES ? sha256Hex(file).catch(() => null) : Promise.resolve(null),
+      ]);
       if (this.closed || item.state !== "waiting") return;
       item.thumb = thumb || null;
+      item.sha256 = digest;
       const meta: Record<string, unknown> = { name: item.name, size: item.size, type: item.type, ts, tid };
       if (thumb) meta.thumb = thumb;
+      if (digest) meta.sha256 = digest;
       await this.sendFrame(F_OFFER, fileId, encoder.encode(JSON.stringify(meta)));
     } catch (err) {
       if (this.closed || item.state !== "waiting") return;
@@ -1320,6 +1354,7 @@ export class PairedSession {
       await this.failIncomingFile(item, `Received ${item.stagedBytes || 0} of ${item.size} bytes`);
       return;
     }
+    let computedHash: string | null = null;
     try {
       const target = item.target;
       if (target._tag === "opfs" || target._tag === "picker") {
@@ -1334,18 +1369,32 @@ export class PairedSession {
         target.writable = null;
         item.transferred = item.writtenBytes || 0;
         if (target._tag === "picker") {
-          if (isImageType(item.type, item.name) && typeof target.handle.getFile === "function") {
+          if (typeof target.handle.getFile === "function") {
             try {
               const savedFile = await target.handle.getFile();
+              computedHash = await sha256Hex(savedFile);
               if (item.writeAborted || item.state !== "finishing") return;
-              item.previewUrl = URL.createObjectURL(savedFile);
-              this.host.refreshThumb(item);
+              if (item.sha256 && computedHash !== item.sha256) {
+                await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
+                return;
+              }
+              if (item.sha256 && computedHash === item.sha256) item.verified = true;
+              if (isImageType(item.type, item.name)) {
+                item.previewUrl = URL.createObjectURL(savedFile);
+                this.host.refreshThumb(item);
+              }
             } catch {}
           }
           item.target = { _tag: "none" };
         } else if (target.handle.getFile) {
           const file = await target.handle.getFile();
+          computedHash = await sha256Hex(file);
           if (item.writeAborted || item.state !== "finishing") return;
+          if (item.sha256 && computedHash !== item.sha256) {
+            await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
+            return;
+          }
+          if (item.sha256 && computedHash === item.sha256) item.verified = true;
           const isImg = isImageType(item.type, item.name);
           if (isImg) {
             item.previewUrl = URL.createObjectURL(file);
@@ -1365,6 +1414,13 @@ export class PairedSession {
         if (item.writeAborted || item.state !== "finishing") return;
         const blob = new Blob(target.chunks as Uint8Array<ArrayBuffer>[], { type: item.type });
         target.chunks = [];
+        computedHash = await sha256Hex(blob);
+        if (item.writeAborted || item.state !== "finishing") return;
+        if (item.sha256 && computedHash !== item.sha256) {
+          await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
+          return;
+        }
+        if (item.sha256 && computedHash === item.sha256) item.verified = true;
         if (isImageType(item.type, item.name)) {
           item.previewUrl = URL.createObjectURL(blob);
           this.host.refreshThumb(item);
@@ -1382,11 +1438,9 @@ export class PairedSession {
     this.host.updateTransferItem(item);
     this.incoming.delete(item.fileId);
     try {
-      await this.sendFrame(
-        F_DONE,
-        item.fileId,
-        encoder.encode(JSON.stringify({ tid: item.tid, ok: true, bytes: item.transferred })),
-      );
+      const doneMeta: Record<string, unknown> = { tid: item.tid, ok: true, bytes: item.transferred };
+      if (computedHash) doneMeta.sha256 = computedHash;
+      await this.sendFrame(F_DONE, item.fileId, encoder.encode(JSON.stringify(doneMeta)));
     } catch {}
   }
 

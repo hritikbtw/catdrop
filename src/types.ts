@@ -223,6 +223,8 @@ export interface TransferBase {
   transferred: number;
   rate: number;
   elapsedMs: number;
+  sha256?: string | null;
+  verified?: boolean;
   error: string | null;
   pauseReason: string;
   manualPause: boolean;
