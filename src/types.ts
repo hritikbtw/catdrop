@@ -238,6 +238,7 @@ export interface TransferBase {
 export interface OutgoingTransfer extends TransferBase {
   dir: "out";
   file?: File;
+  hashPromise?: Promise<string | null> | null;
   ackBytes?: number;
   sendOff?: number;
   sendDone?: boolean;

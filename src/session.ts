@@ -42,7 +42,7 @@ import {
   WRITE_BATCH_BYTES,
 } from "./protocol";
 import { isJsAddress } from "./crypto";
-import { FAST_HASH_MAX_BYTES, SHA256_RE, sha256Hex } from "./sha256";
+import { FAST_HASH_MAX_BYTES, fileHash, HASH_TAG_RE } from "./sha256";
 import { generateThumbnail, triggerDownload } from "./ui";
 import type {
   IncomingTransfer,
@@ -711,6 +711,9 @@ export class PairedSession {
           }
           if (nextOff >= item.size) {
             item.sendDone = true;
+            if (!item.sha256 && !item.hashPromise && item.file) {
+              item.hashPromise = fileHash(item.file).catch(() => null);
+            }
           }
         } catch (err) {
           if ((item.gen || 0) !== gen || item.state !== "sending") continue;
@@ -922,7 +925,7 @@ export class PairedSession {
           if (clash && clash !== existing) return;
           if (existing.fileId !== fileId) this.incoming.delete(existing.fileId);
           existing.fileId = fileId;
-          if (!existing.sha256 && typeof meta.sha256 === "string" && SHA256_RE.test(meta.sha256)) {
+          if (!existing.sha256 && typeof meta.sha256 === "string" && HASH_TAG_RE.test(meta.sha256)) {
             existing.sha256 = meta.sha256;
           }
           this.incoming.set(fileId, existing);
@@ -951,7 +954,7 @@ export class PairedSession {
         stagedBytes: 0,
         rate: 0,
         elapsedMs: 0,
-        sha256: typeof meta.sha256 === "string" && SHA256_RE.test(meta.sha256) ? meta.sha256 : null,
+        sha256: typeof meta.sha256 === "string" && HASH_TAG_RE.test(meta.sha256) ? meta.sha256 : null,
         error: null,
         pauseReason: "",
         manualPause: false,
@@ -1199,14 +1202,14 @@ export class PairedSession {
       item.slab = null;
       item.prefetch = null;
       if (info?.ok && info.bytes === item.size) {
-        const peerHash = typeof info.sha256 === "string" && SHA256_RE.test(info.sha256) ? info.sha256 : null;
+        const peerHash = typeof info.sha256 === "string" && HASH_TAG_RE.test(info.sha256) ? info.sha256 : null;
         if (peerHash) {
           let expected = item.sha256 || null;
-          if (!expected && item.file) {
+          if (!expected && (item.hashPromise || item.file)) {
             item.state = "finishing";
             this.host.updateTransferItem(item);
             try {
-              expected = await sha256Hex(item.file);
+              expected = item.hashPromise ? await item.hashPromise : await fileHash(item.file!);
               item.sha256 = expected;
             } catch {}
             if (this.closed || item.state !== "finishing") return;
@@ -1331,7 +1334,7 @@ export class PairedSession {
     try {
       const [thumb, digest] = await Promise.all([
         generateThumbnail(file),
-        file.size <= FAST_HASH_MAX_BYTES ? sha256Hex(file).catch(() => null) : Promise.resolve(null),
+        file.size <= FAST_HASH_MAX_BYTES ? fileHash(file).catch(() => null) : Promise.resolve(null),
       ]);
       if (this.closed || item.state !== "waiting") return;
       item.thumb = thumb || null;
@@ -1372,7 +1375,7 @@ export class PairedSession {
           if (typeof target.handle.getFile === "function") {
             try {
               const savedFile = await target.handle.getFile();
-              computedHash = await sha256Hex(savedFile);
+              computedHash = await fileHash(savedFile);
               if (item.writeAborted || item.state !== "finishing") return;
               if (item.sha256 && computedHash !== item.sha256) {
                 await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
@@ -1388,7 +1391,7 @@ export class PairedSession {
           item.target = { _tag: "none" };
         } else if (target.handle.getFile) {
           const file = await target.handle.getFile();
-          computedHash = await sha256Hex(file);
+          computedHash = await fileHash(file);
           if (item.writeAborted || item.state !== "finishing") return;
           if (item.sha256 && computedHash !== item.sha256) {
             await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
@@ -1414,7 +1417,7 @@ export class PairedSession {
         if (item.writeAborted || item.state !== "finishing") return;
         const blob = new Blob(target.chunks as Uint8Array<ArrayBuffer>[], { type: item.type });
         target.chunks = [];
-        computedHash = await sha256Hex(blob);
+        computedHash = await fileHash(blob);
         if (item.writeAborted || item.state !== "finishing") return;
         if (item.sha256 && computedHash !== item.sha256) {
           await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
