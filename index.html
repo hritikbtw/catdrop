@@ -147,7 +147,13 @@
         <div class="disconnected-inner">
           <span class="disconnected-text" id="disconnected-text">Peer disconnected.</span>
           <div class="disconnected-actions">
-            <button type="button" class="btn btn-sm btn-primary" id="reconnect-btn" hidden>Reconnect</button>
+            <button type="button" class="btn btn-sm btn-primary" id="reconnect-btn" title="Reconnect now" aria-label="Reconnect now" hidden>
+              <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Reconnect now</span>
+            </button>
+            <button type="button" class="btn btn-sm btn-icon-sq" id="cancel-reconnect-btn" title="Cancel auto-reconnect" aria-label="Cancel auto-reconnect" hidden>
+              <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
             <button type="button" class="btn btn-sm" id="new-session-btn">New session</button>
           </div>
         </div>

@@ -294,7 +294,12 @@ function syncView(): void {
   ui.disconnectedText.textContent = disconnectedLabel;
   ui.reconnectBtn.hidden = !sessionEnded || paired || !lastPeerAddress;
   ui.reconnectBtn.disabled = connecting;
-  ui.reconnectBtn.textContent = connecting ? "Reconnecting…" : "Reconnect";
+  ui.reconnectBtn.classList.toggle("spinning", connecting);
+  const reconnectSpan = ui.reconnectBtn.querySelector("span");
+  if (reconnectSpan) {
+    reconnectSpan.textContent = connecting ? "Reconnecting…" : "Reconnect now";
+  }
+  ui.cancelReconnectBtn.hidden = !sessionEnded || paired || !autoReconnectFiber;
   if (!paired) {
     ui.dropOverlay.hidden = true;
     dragDepth = 0;
@@ -1059,35 +1064,53 @@ function startAutoReconnect(immediate = false): void {
   if (autoReconnectFiber) return;
   const isLeader = !listener?.nodeKey || !lastPeerNodeKey || listener.nodeKey < lastPeerNodeKey;
   const initialStagger = !immediate && !isLeader ? AUTO_RECONNECT_FOLLOWER_STAGGER_MS : 0;
-  disconnectedLabel = "Connection lost. Reconnecting…";
-  syncView();
 
   let fiber: Fiber.Fiber<void, never> | null = null;
   const loop = Effect.gen(function* () {
     for (let i = 0; i < AUTO_RECONNECT_DELAYS_MS.length; i += 1) {
       const baseDelay = i === 0 && immediate ? 0 : AUTO_RECONNECT_DELAYS_MS[i] + (i === 0 ? initialStagger : 0);
-      if (baseDelay > 0) yield* Effect.sleep(baseDelay);
+      if (baseDelay > 0) {
+        let remainingMs = baseDelay;
+        while (remainingMs > 0) {
+          if (closing || !sessionEnded || session || !lastPeerAddress || lastDropWasClean) return;
+          const secs = Math.max(1, Math.ceil(remainingMs / 1000));
+          disconnectedLabel = `Reconnecting in ${secs}s…`;
+          syncView();
+          const step = Math.min(1000, remainingMs);
+          yield* Effect.sleep(step);
+          remainingMs -= step;
+        }
+      }
       if (closing || !sessionEnded || session || !lastPeerAddress || lastDropWasClean) return;
-      if (typeof navigator !== "undefined" && navigator.onLine === false) continue;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        disconnectedLabel = "Offline · waiting to reconnect…";
+        syncView();
+        continue;
+      }
       if (!connecting) {
+        disconnectedLabel = "Reconnecting…";
+        syncView();
         yield* Effect.promise(() => connectToPeer(lastPeerAddress, { silent: true }));
       }
       if (session || !sessionEnded || closing || lastDropWasClean) return;
     }
     if (!session && sessionEnded && !lastDropWasClean) {
       disconnectedLabel = "Connection lost.";
-      syncView();
     }
   }).pipe(
     Effect.ensuring(
       Effect.sync(() => {
-        if (fiber && autoReconnectFiber === fiber) autoReconnectFiber = null;
+        if (fiber && autoReconnectFiber === fiber) {
+          autoReconnectFiber = null;
+          syncView();
+        }
       }),
     ),
   );
 
   fiber = Effect.runFork(loop);
   autoReconnectFiber = fiber;
+  syncView();
 }
 
 const sessionHost = {
@@ -1806,8 +1829,17 @@ ui.reconnectBtn.addEventListener("click", () => {
   if (lastPeerAddress && !connecting && !session) {
     stopAutoReconnect();
     lastDropWasClean = false;
+    disconnectedLabel = "Reconnecting…";
+    syncView();
     void connectToPeer(lastPeerAddress);
   }
+});
+ui.cancelReconnectBtn.addEventListener("click", () => {
+  stopAutoReconnect();
+  if (connecting) cancelConnect();
+  lastDropWasClean = true; // Don't immediately restart on focus/online until user clicks Reconnect now.
+  disconnectedLabel = "Connection lost.";
+  syncView();
 });
 ui.newSessionBtn.addEventListener("click", () => {
   stopAutoReconnect();

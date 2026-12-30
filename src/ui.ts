@@ -86,6 +86,7 @@ export function getUiRefs() {
     disconnectedBar: el<HTMLDivElement>("disconnected-bar"),
     disconnectedText: el<HTMLSpanElement>("disconnected-text"),
     reconnectBtn: el<HTMLButtonElement>("reconnect-btn"),
+    cancelReconnectBtn: el<HTMLButtonElement>("cancel-reconnect-btn"),
     newSessionBtn: el<HTMLButtonElement>("new-session-btn"),
     saveAllBtn: el<HTMLButtonElement>("save-all-btn"),
     clearTransfers: el<HTMLButtonElement>("clear-transfers"),

@@ -1071,11 +1071,19 @@ body.in-session {
   color: var(--text-2);
 }
 
+.disconnected-text {
+  font-variant-numeric: tabular-nums;
+}
+
 .disconnected-actions {
   flex: none;
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+
+#reconnect-btn.spinning .btn-icon {
+  animation: spin 0.7s linear infinite;
 }
 
 /* Buttons */
