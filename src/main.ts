@@ -1617,7 +1617,9 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
     runtime = null;
   }
   engineMode = mode;
-  if (appState._tag !== "connecting") appState = { _tag: "booting", mode };
+  if (appState._tag !== "connecting" && appState._tag !== "disconnected") {
+    appState = { _tag: "booting", mode };
+  }
   listener = null;
   activePeers.clear();
   updateEngineUI();

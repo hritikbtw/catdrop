@@ -286,8 +286,8 @@ export class StreamConn implements TransportConn {
 
   pushDerpData(body: Uint8Array): void {
     if (this.closed || body.length < 4) return;
-    // Ignore stale/unexpected DERP data if a healthy WebRTC DataChannel is already open.
-    if (this.mode._tag === "dc-open") return;
+    // Ignore stale/unexpected DERP data only while the WebRTC DataChannel is actually healthy.
+    if (this.dcHealthy()) return;
     const seq = new DataView(body.buffer, body.byteOffset, 4).getUint32(0, false);
     const data = body.subarray(4);
     if (seq < this.derpRecvNext) {

@@ -202,7 +202,12 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     cancelReconnect(key);
     let self: Fiber.Fiber<void, never> | null = null;
     const eff = Effect.sleep(delayMs).pipe(
-      Effect.flatMap(() => (closed ? Effect.void : Effect.promise(() => task().catch(() => {})))),
+      Effect.flatMap(() => {
+        if (self && reconnectFibers.get(key) === self) {
+          reconnectFibers.delete(key);
+        }
+        return closed ? Effect.void : Effect.promise(() => task().catch(() => {}));
+      }),
       Effect.ensuring(
         Effect.sync(() => {
           if (self && reconnectFibers.get(key) === self) {
