@@ -67,7 +67,10 @@ const WEBRTC_WAIT_MS = 6500;
 const ICE_RESTART_GRACE_MS = 8000;
 const PEER_GONE_GRACE_MS = 25_000;
 
-const DEFAULT_ICE_SERVERS: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+];
 
 interface TxLanes {
   clients: DerpClient[];
@@ -184,11 +187,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
     for (const s of sessions.values()) {
       if (s.stream.closed) continue;
-      if (s.stream.dcLostPending) {
-        try {
-          s.sendCtrl({ type: "dc-lost" });
-        } catch {}
-      } else if (s.stream.usingDC && s.stream.pc && s.stream.pc.connectionState !== "connected") {
+      if (s.stream.usingDC && s.stream.pc && s.stream.pc.connectionState !== "connected") {
         triggerIceRestart(s);
       }
     }
@@ -613,9 +612,16 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       });
       sessionObj = { stream, cipher, peerPub, pendingCandidates: [], isDialer: false, sendCtrl, txLanes };
       sessions.set(sid, sessionObj);
+      const tryingWebRTC = Boolean(msg.webrtc && webRTCEnabled);
       setPeerState(peerNodeKey, {
-        state: msg.webrtc && webRTCEnabled ? "connecting" : "derp",
+        state: tryingWebRTC ? "connecting" : "derp",
       });
+      // Eagerly initialize AES-256-GCM (15x faster than pure-JS NaCl), and pre-warm
+      // DERP TX lanes immediately when WebRTC isn't being attempted.
+      void cipher.initGcm();
+      if (!tryingWebRTC) {
+        ensureTxLanes(sessionObj, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
+      }
       onConnection?.(stream);
       return;
     }
@@ -670,6 +676,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
           session.sendCtrl({ type: "answer-declined" });
         } catch {}
         setPeerState(peerNodeKey, { state: "derp" });
+        ensureTxLanes(session, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
         return;
       }
       try {
@@ -681,7 +688,10 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
           pc,
           peerNodeKey,
           () => {
-            if (!stream.usingDC) setPeerState(peerNodeKey, { state: "derp" });
+            if (!stream.usingDC) {
+              setPeerState(peerNodeKey, { state: "derp" });
+              ensureTxLanes(session, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
+            }
           },
           () => triggerIceRestart(session),
         );
@@ -1406,6 +1416,12 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       const tryWebRTC = webRTCEnabled && typeof RTCPeerConnection === "function";
       setPeerState(peerNodeKey, { state: tryWebRTC ? "connecting" : "derp" });
 
+      // Eagerly initialize AES-256-GCM so DERP packets avoid pure-JS NaCl right away.
+      void cipher.initGcm();
+      if (!tryWebRTC) {
+        ensureTxLanes(session, () => dialClients.get(dialRegionId)?.url || null);
+      }
+
       sendCtrl({
         type: "open",
         webrtc: tryWebRTC,
@@ -1419,16 +1435,10 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
             settled = true;
             clearTimeout(waitTimer);
             if (!stream.closed && !stream.usingDC && state) {
-              // Lock this stream to DERP so late WebRTC open can't reorder chunks.
-              try {
-                stream.dc?.close();
-              } catch {}
-              try {
-                stream.pc?.close();
-              } catch {}
-              stream.dc = null;
-              stream.pc = null;
+              // Lock this stream to DERP and immediately pre-warm TX lanes + AES-GCM.
+              stream.fallbackToDerp(false);
               setPeerState(peerNodeKey, { state });
+              if (session) ensureTxLanes(session, () => dialClients.get(dialRegionId)?.url || null);
             }
             resolve();
           };

@@ -11,7 +11,7 @@ export const PKT_PAKE_OK = 0x07;
 
 export const SID_LEN = 16;
 export const DERP_CHUNK_SIZE = 31 * 1024;
-export const DERP_WINDOW = 16;
+export const DERP_WINDOW = 6;
 export const DERP_WINDOW_MAX = 100;
 export const DERP_OOO_MAX = 300;
 export const DERP_RETRY_MS = 450;
@@ -67,8 +67,7 @@ export interface StreamConnOptions {
 export type TransportMode =
   | { readonly _tag: "derp"; readonly peerGone: boolean }
   | { readonly _tag: "dc-negotiating"; readonly peerGone: boolean }
-  | { readonly _tag: "dc-open"; readonly restarting: boolean; readonly peerGone: boolean }
-  | { readonly _tag: "dc-fallback"; readonly retries: number; readonly sentAt: number; readonly peerGone: boolean };
+  | { readonly _tag: "dc-open"; readonly restarting: boolean; readonly peerGone: boolean };
 
 // Unified reliable byte stream over either WebRTC DataChannel or DERP relay,
 // with receiver-driven credit flow control so senders pause until accepted.
@@ -80,8 +79,6 @@ export class StreamConn implements TransportConn {
   private readonly sendCtrlRemote: (msg: Record<string, unknown>) => void;
   private readonly sendDataRemote: (seq: number, chunk: Uint8Array) => void;
   private readonly onCloseCb?: () => void;
-  private readonly onFallbackDerp?: () => void;
-  private readonly onPeerDerpGoneFallback?: () => void;
   private readonly getDerpWindow: (() => number) | null;
   private readonly onEnsureDerpLanes: (() => void) | null;
   public onDerpReconnect: (() => void) | null = null;
@@ -98,10 +95,6 @@ export class StreamConn implements TransportConn {
 
   get dcRestarting(): boolean {
     return this.mode._tag === "dc-open" && this.mode.restarting;
-  }
-
-  get dcLostPending(): boolean {
-    return this.mode._tag === "dc-fallback";
   }
 
   get peerDerpGone(): boolean {
@@ -152,17 +145,24 @@ export class StreamConn implements TransportConn {
     this.sendCtrlRemote = opts.onCtrl;
     this.sendDataRemote = opts.onData;
     this.onCloseCb = opts.onClose;
-    this.onFallbackDerp = opts.onFallbackDerp;
-    this.onPeerDerpGoneFallback = opts.onPeerDerpGoneFallback;
     this.getDerpWindow = opts.getDerpWindow ?? null;
     this.onEnsureDerpLanes = opts.onEnsureDerpLanes ?? null;
   }
 
-  fallbackToDerp(notifyRemote = true): void {
+  /**
+   * Drop an active DataChannel by failing the stream cleanly so Effect auto-reconnect
+   * re-establishes (preferring WebRTC P2P again) and resumes from the exact flushed byte offset.
+   * This removes the fragile mid-stream dc-lost/dc-lost-ack lockstep switching protocol.
+   */
+  fallbackToDerp(_notifyRemote = true): void {
     if (this.closed) return;
-    if (!this.usingDC && !this.pc && !this.dc) return;
-    const wasUsingDC = this.mode._tag === "dc-open";
-    const peerWasGone = this.mode.peerGone;
+    if (this.mode._tag === "dc-open") {
+      if (!this.remoteFin) {
+        this.fail(new Error("Connection lost."));
+      }
+      return;
+    }
+    if (!this.pc && !this.dc) return;
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -185,24 +185,7 @@ export class StreamConn implements TransportConn {
         oldPc.close();
       }
     } catch {}
-    if (notifyRemote && wasUsingDC && !this.remoteFin) {
-      this.mode = { _tag: "dc-fallback", retries: 0, sentAt: performance.now(), peerGone: peerWasGone };
-      try {
-        this.sendCtrlRemote({ type: "dc-lost" });
-      } catch {}
-      this.ensureDerpRetryTimer();
-    } else {
-      this.mode = { _tag: "derp", peerGone: peerWasGone };
-      if (!notifyRemote) {
-        try {
-          this.sendCtrlRemote({ type: "dc-lost-ack" });
-        } catch {}
-      }
-    }
-    if (wasUsingDC) {
-      this.onFallbackDerp?.();
-      if (peerWasGone) this.onPeerDerpGoneFallback?.();
-    }
+    this.mode = { _tag: "derp", peerGone: this.mode.peerGone };
   }
 
   attachDataChannel(dc: RTCDataChannel, onOpen?: () => void): void {
@@ -269,10 +252,8 @@ export class StreamConn implements TransportConn {
 
   pushDerpData(body: Uint8Array): void {
     if (this.closed || body.length < 4) return;
-    // Peer is actively transmitting on DERP — immediately drop our DC so both sides stay in lockstep.
-    if (this.usingDC) {
-      this.fallbackToDerp(false);
-    }
+    // Ignore stale/unexpected DERP data if a healthy WebRTC DataChannel is already open.
+    if (this.mode._tag === "dc-open") return;
     const seq = new DataView(body.buffer, body.byteOffset, 4).getUint32(0, false);
     const data = body.subarray(4);
     if (seq < this.derpRecvNext) {
@@ -301,25 +282,12 @@ export class StreamConn implements TransportConn {
   private ensureDerpRetryTimer(): void {
     if (this.derpRetryTimer || this.closed) return;
     this.derpRetryTimer = setInterval(() => {
-      if (this.closed || (this.derpUnacked.size === 0 && !this.dcLostPending)) {
+      if (this.closed || this.derpUnacked.size === 0) {
         if (this.derpRetryTimer) clearInterval(this.derpRetryTimer);
         this.derpRetryTimer = null;
         return;
       }
       const now = performance.now();
-      if (this.mode._tag === "dc-fallback") {
-        const wait = Math.min(DERP_RETRY_MAX_MS, DERP_RETRY_MS * Math.pow(1.4, this.mode.retries));
-        if (now - this.mode.sentAt >= wait) {
-          if (this.mode.retries >= DERP_MAX_RETRIES) {
-            this.mode = { _tag: "derp", peerGone: this.mode.peerGone };
-          } else {
-            this.mode = { ...this.mode, retries: this.mode.retries + 1, sentAt: now };
-            try {
-              this.sendCtrlRemote({ type: "dc-lost" });
-            } catch {}
-          }
-        }
-      }
       for (const entry of this.derpUnacked.values()) {
         const base = this.derpSmRtt > 0 ? Math.max(DERP_RETRY_MS, this.derpSmRtt * 2.5) : DERP_RETRY_MS;
         const wait = Math.min(DERP_RETRY_MAX_MS, base * Math.pow(1.4, entry.retries));
@@ -340,12 +308,6 @@ export class StreamConn implements TransportConn {
   kickDerpRetries(): void {
     if (this.closed) return;
     const now = performance.now();
-    if (this.mode._tag === "dc-fallback") {
-      this.mode = { ...this.mode, sentAt: now };
-      try {
-        this.sendCtrlRemote({ type: "dc-lost" });
-      } catch {}
-    }
     for (const entry of this.derpUnacked.values()) {
       entry.sentAt = now;
       try {
@@ -434,11 +396,8 @@ export class StreamConn implements TransportConn {
         this.wakeRecvWaiters();
       }
     } else if (msg.type === "dc-lost") {
+      // Backwards compatibility with older peers still running mid-stream fallback.
       this.fallbackToDerp(false);
-    } else if (msg.type === "dc-lost-ack") {
-      if (this.mode._tag === "dc-fallback") {
-        this.mode = { _tag: "derp", peerGone: this.mode.peerGone };
-      }
     } else if (msg.type === "close") {
       if (msg.reason === "bye") this.peerClosedBye = true;
       this.remoteFin = true;
@@ -584,9 +543,9 @@ export class StreamConn implements TransportConn {
         }
       }
       if (!sentViaDC) {
-        if (!priority && slice.length >= 1024) this.onEnsureDerpLanes?.();
+        this.onEnsureDerpLanes?.();
         const baseWin = this.getDerpWindow ? this.getDerpWindow() : DERP_WINDOW;
-        await this.waitForDerpWindow(priority ? baseWin + 16 : baseWin);
+        await this.waitForDerpWindow(priority ? baseWin + 10 : baseWin);
         if (this.closed) throw this.failError || new Error("Connection closed");
         const copy = slice.slice();
         this.sendDerpReliable((seq) => this.sendDataRemote(seq, copy));

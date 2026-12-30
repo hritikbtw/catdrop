@@ -712,10 +712,25 @@ export class PairedSession {
           }
         } catch (err) {
           if ((item.gen || 0) !== gen || item.state !== "sending") continue;
-          item.sendDone = true;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isDisconnect =
+            this.closed ||
+            /Connection lost|Connection closed|Disconnected|Stream is closed/i.test(msg);
+          item.slab = null;
           item.prefetch = null;
+          item.gen = (item.gen || 0) + 1;
+          if (isDisconnect) {
+            // Preserve the transfer so auto-reconnect resumes cleanly from the flushed byte offset.
+            item.state = "paused";
+            item.autoResume = !item.manualPause;
+            if (!item.manualPause) item.pauseReason = "Waiting for reconnect";
+            item.transferred = Math.min(item.transferred, item.ackBytes || item.transferred);
+            this.host.updateTransferItem(item);
+            break;
+          }
+          item.sendDone = true;
           item.state = "error";
-          item.error = err instanceof Error ? err.message : String(err);
+          item.error = msg;
           this.host.updateTransferItem(item);
           this.outgoing.delete(item.fileId);
           if (!this.closed) {
