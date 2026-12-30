@@ -1336,9 +1336,10 @@ export class PairedSession {
             item.opfsName = null;
             item.opfsHandle = null;
             if (partName) {
+              const keepMs = Math.max(60_000, Math.min(10 * 60_000, Math.ceil(item.size / (5 * 1024 * 1024)) * 1000));
               setTimeout(() => {
                 void opfsRemovePart(partName);
-              }, 60_000);
+              }, keepMs);
             }
           }
         }

@@ -96,6 +96,8 @@ export function getUiRefs() {
     engineFootnote: el<HTMLSpanElement>("engine-footnote"),
     webrtcToggle: el<HTMLInputElement>("webrtc-toggle"),
     webrtcNote: el<HTMLSpanElement>("webrtc-note"),
+    savePickerRow: el<HTMLLabelElement>("save-picker-row"),
+    savePickerToggle: el<HTMLInputElement>("save-picker-toggle"),
     detailPeer: el<HTMLElement>("detail-peer"),
     detailRegion: el<HTMLElement>("detail-region"),
     detailNode: el<HTMLElement>("detail-node"),

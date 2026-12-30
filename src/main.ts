@@ -101,6 +101,10 @@ let fatalError: string | null = null;
 let closing = false;
 let connecting = false;
 let connectAbort: AbortController | null = null;
+const OPFS_PICKER_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024;
+const hasSavePicker = typeof globalThis.showSaveFilePicker === "function";
+ui.savePickerRow.hidden = !hasSavePicker;
+let savePickerEnabled = false;
 let webRTCEnabled = ui.webrtcToggle.checked;
 let nextFileIdCounter = 1 + (crypto.getRandomValues(new Uint32Array(1))[0] & 0x3fffffff);
 let nextMsgIdCounter = 1;
@@ -968,7 +972,10 @@ async function acceptIncomingFile(item: TransferItem): Promise<"ok" | "aborted" 
   let opfsHandle: FileHandleLike | null = null;
   let storage: "picker" | "opfs" | "memory" = "memory";
 
-  if (typeof globalThis.showSaveFilePicker === "function") {
+  // Default to OPFS -> browser Downloads so files appear in Chrome's Downloads bubble on PC too.
+  // Use showSaveFilePicker only when opted in or for very large files (> 2 GB).
+  const usePicker = hasSavePicker && (savePickerEnabled || item.size > OPFS_PICKER_THRESHOLD_BYTES);
+  if (usePicker && globalThis.showSaveFilePicker) {
     try {
       saveHandle = await globalThis.showSaveFilePicker({ suggestedName: item.name });
       writable = await saveHandle.createWritable();
@@ -2008,6 +2015,9 @@ ui.webrtcToggle.addEventListener("change", () => {
     : "Disabled. All traffic relays through DERP.";
   runtime?.setWebRTCEnabled(webRTCEnabled);
   renderTransport();
+});
+ui.savePickerToggle.addEventListener("change", () => {
+  savePickerEnabled = ui.savePickerToggle.checked;
 });
 
 /* ---------- QR scanner ---------- */
