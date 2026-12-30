@@ -111,7 +111,7 @@ export function createQrScanner(deps: QrScannerDeps) {
         }
         stop();
         if (deps.dialog.open) deps.dialog.close();
-        deps.onDetected(address);
+        deps.onDetected(value);
       }
     } catch {
       if (state.detector && typeof globalThis.jsQR === "function") state.detector = null;

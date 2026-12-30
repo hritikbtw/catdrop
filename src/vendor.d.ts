@@ -107,6 +107,7 @@ export interface CatDropDebugHandle {
   readonly activePeers: Map<string, unknown>;
   readonly webRTCEnabled: boolean;
   readonly inviteLink: string;
+  readonly settingsInviteLink: string;
   connectToPeer(rawValue?: string): Promise<void>;
   switchEngine(mode: "js" | "wasm"): Promise<void>;
   normalizeAddress(value: string): string;

@@ -70,6 +70,7 @@ export interface SessionHost {
   seenIncomingIds: Set<string>;
   getListener(): ListenerInfo | null;
   getLastPeerNodeKey(): string;
+  consumeOutgoingResumeToken(): string;
   setLastPeerAddress(addr: string): void;
   setLastPeerNodeKey(key: string): void;
   currentTransportState(): TransportState | null;
@@ -84,7 +85,7 @@ export interface SessionHost {
   addTransferRow(item: TransferItem): void;
   updateTransferItem(item: TransferItem): void;
   refreshThumb(item: TransferItem): void;
-  onHelloCheckReconnect(sess: PairedSession, incomingNodeKey: string): void;
+  onHelloCheckReconnect(sess: PairedSession, incomingNodeKey: string, incomingResume: string): void;
 }
 
 export class PairedSession {
@@ -194,12 +195,13 @@ export class PairedSession {
   private sendHello(): void {
     const listener = this.host.getListener();
     if (this.closed || !listener?.address) return;
-    const payload = encoder.encode(
-      JSON.stringify({
-        addr: listener.address,
-        nodeKey: listener.nodeKey || "",
-      }),
-    );
+    const resume = this.host.consumeOutgoingResumeToken();
+    const body: Record<string, string> = {
+      addr: listener.address,
+      nodeKey: listener.nodeKey || "",
+    };
+    if (resume) body.resume = resume;
+    const payload = encoder.encode(JSON.stringify(body));
     void this.sendFrame(F_HELLO, 0, payload).catch(() => {});
   }
 
@@ -773,7 +775,9 @@ export class PairedSession {
       }
       const incomingNodeKey =
         typeof info?.nodeKey === "string" && info.nodeKey && info.nodeKey.length < 128 ? info.nodeKey : "";
-      this.host.onHelloCheckReconnect(this, incomingNodeKey);
+      const incomingResume =
+        typeof info?.resume === "string" && /^[0-9a-f]{32}$/i.test(info.resume) ? info.resume.toLowerCase() : "";
+      this.host.onHelloCheckReconnect(this, incomingNodeKey, incomingResume);
       if (
         info &&
         typeof info.addr === "string" &&

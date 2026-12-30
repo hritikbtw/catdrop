@@ -208,6 +208,35 @@
         </span>
       </label>
 
+      <div class="settings-pair" id="settings-pair" hidden>
+        <div class="settings-pair-head">
+          <strong>Rejoin or share</strong>
+          <span class="toggle-desc" id="settings-pair-hint">Scan to continue this chat on another tab or device.</span>
+        </div>
+        <div class="code-row" id="settings-code-block" hidden>
+          <button type="button" class="pairing-code" id="settings-pairing-code" title="Click to copy pairing code">…</button>
+          <button type="button" class="btn btn-sm" id="settings-copy-code">
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <span>Copy</span>
+          </button>
+        </div>
+        <div class="qr-inline">
+          <div class="qr-frame" id="settings-qr-code"></div>
+          <div class="qr-side">
+            <div class="action-row">
+              <button type="button" class="btn btn-sm" id="settings-copy-link">
+                <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17H7A5 5 0 0 1 7 7h2M15 7h2a5 5 0 1 1 0 10h-2M8 12h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                <span>Copy link</span>
+              </button>
+              <button type="button" class="btn btn-sm" id="settings-copy-addr">
+                <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                <span>Copy address</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <dl class="meta-grid" id="details-grid">
         <div><dt>Peer</dt><dd><code id="detail-peer">-</code></dd></div>
         <div><dt>Relay</dt><dd id="detail-region">-</dd></div>

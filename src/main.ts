@@ -2,11 +2,14 @@ import { Effect, Fiber } from "effect";
 import { createJsEngine, isJsAddress, isPairingCode, normalizePairingCode } from "./js-engine";
 import { cleanupItemStorage, opfsCreatePart, opfsRemovePart, opfsSweepOrphansEffect } from "./opfs";
 import {
+  constantTimeEqual,
   createAddressHelpers,
   dayKey,
+  decoder,
   DIAL_TIMEOUT_MS,
   encoder,
   F_ACCEPT,
+  F_HELLO,
   F_REJECT,
   fileExtension,
   fmtBytes,
@@ -16,6 +19,7 @@ import {
   isImageType,
   isMagic,
   MAGIC,
+  makeResumeToken,
   makeTransferId,
   MAX_TEXT_LEN,
   RateMeter,
@@ -55,7 +59,7 @@ const derpMapPromise: Promise<DerpMap | null> = fetch(DERP_MAP_URL)
   .then((r) => (r.ok ? (r.json() as Promise<DerpMap>) : null))
   .catch(() => null);
 
-const { normalizeAddress, detectAddressEngine } = createAddressHelpers(
+const { parseInviteInput, normalizeAddress, detectAddressEngine } = createAddressHelpers(
   isPairingCode,
   normalizePairingCode,
   isJsAddress,
@@ -69,6 +73,7 @@ interface PendingReconnectSnapshot {
   frag: DocumentFragment;
   peerAddress: string;
   peerNodeKey: string;
+  resumeToken: string;
   draft: string;
   session: PairedSession | null;
   timer: ReturnType<typeof setTimeout> | null;
@@ -86,6 +91,8 @@ let disconnectedLabel = "Peer disconnected.";
 let lastPeerAddress = "";
 let lastPeerNodeKey = "";
 let lastPeerConnKey = "";
+let sessionResumeToken = "";
+let outgoingResumeToken = "";
 let pendingReconnect: PendingReconnectSnapshot | null = null;
 let previewCurrentItem: TransferItem | null = null;
 let engineMode: EngineMode = "js";
@@ -300,6 +307,7 @@ function syncView(): void {
   updateEngineUI();
   updateTransferCounts();
   renderTransport();
+  syncSettingsPair();
 }
 
 function cancelConnect(): void {
@@ -890,6 +898,7 @@ function restorePendingReconnect(sess: PairedSession): void {
   else ui.chatLog.append(snap.frag);
   if (!lastPeerAddress && snap.peerAddress) lastPeerAddress = snap.peerAddress;
   if (!lastPeerNodeKey && snap.peerNodeKey) lastPeerNodeKey = snap.peerNodeKey;
+  if (snap.resumeToken) sessionResumeToken = snap.resumeToken;
   if (!ui.msgInput.value && snap.draft) {
     ui.msgInput.value = snap.draft;
     autoGrowComposer();
@@ -915,6 +924,7 @@ function resetTimeline(): void {
   }
   timeline.length = 0;
   seenIncomingIds.clear();
+  sessionResumeToken = "";
   ui.chatLog.replaceChildren();
   updateTransferCounts();
 }
@@ -1085,6 +1095,11 @@ const sessionHost = {
   seenIncomingIds,
   getListener: () => listener,
   getLastPeerNodeKey: () => lastPeerNodeKey,
+  consumeOutgoingResumeToken: () => {
+    const tok = outgoingResumeToken;
+    outgoingResumeToken = "";
+    return tok;
+  },
   setLastPeerAddress: (addr: string) => {
     lastPeerAddress = addr;
   },
@@ -1118,10 +1133,17 @@ const sessionHost = {
   addTransferRow,
   updateTransferItem,
   refreshThumb,
-  onHelloCheckReconnect: (sess: PairedSession, incomingNodeKey: string) => {
+  onHelloCheckReconnect: (sess: PairedSession, incomingNodeKey: string, incomingResume: string) => {
     if (pendingReconnect && pendingReconnect.session === sess) {
-      if (incomingNodeKey && incomingNodeKey === pendingReconnect.peerNodeKey) {
+      const resumeMatch = Boolean(
+        incomingResume &&
+          pendingReconnect.resumeToken &&
+          constantTimeEqual(incomingResume, pendingReconnect.resumeToken),
+      );
+      const keyMatch = Boolean(incomingNodeKey && incomingNodeKey === pendingReconnect.peerNodeKey);
+      if (resumeMatch || keyMatch) {
         restorePendingReconnect(sess);
+        if (incomingNodeKey) lastPeerNodeKey = incomingNodeKey;
       } else {
         discardPendingReconnect();
       }
@@ -1154,6 +1176,7 @@ function attachSession(conn: TransportConn, reader: StreamReader, { isReconnect 
       frag: savedFrag,
       peerAddress: lastPeerAddress,
       peerNodeKey: lastPeerNodeKey,
+      resumeToken: sessionResumeToken,
       draft: ui.msgInput.value,
       session: null,
       timer: null,
@@ -1162,13 +1185,17 @@ function attachSession(conn: TransportConn, reader: StreamReader, { isReconnect 
     lastPeerAddress = "";
     lastPeerNodeKey = "";
     lastPeerConnKey = "";
+    sessionResumeToken = makeResumeToken();
     ui.msgInput.value = "";
   } else if (!samePeerReconnect) {
     resetTimeline();
     lastPeerAddress = "";
     lastPeerNodeKey = "";
     lastPeerConnKey = "";
+    sessionResumeToken = makeResumeToken();
     ui.msgInput.value = "";
+  } else if (!sessionResumeToken) {
+    sessionResumeToken = makeResumeToken();
   }
   if (peerKey) lastPeerConnKey = peerKey;
   if (!lastPeerNodeKey && peerKey) lastPeerNodeKey = peerKey;
@@ -1186,11 +1213,44 @@ function attachSession(conn: TransportConn, reader: StreamReader, { isReconnect 
   void session.startReadLoop();
 }
 
-async function handleIncomingConnection(conn: TransportConn): Promise<void> {
-  if (session && !session.closed) {
-    await conn.close().catch(() => {});
-    return;
+async function waitForResumeHello(conn: TransportConn, reader: StreamReader, timeoutMs = 3000): Promise<{
+  addr: string;
+  nodeKey: string;
+  resume: string;
+} | null> {
+  const timer = setTimeout(() => {
+    void conn.close().catch(() => {});
+  }, timeoutMs);
+  try {
+    const hdr = await reader.readExact(9);
+    if (!hdr) return null;
+    const type = hdr[0];
+    const view = new DataView(hdr.buffer, hdr.byteOffset, 9);
+    const len = view.getUint32(5, false);
+    if (type !== F_HELLO || len === 0 || len > 4096) return null;
+    const payload = await reader.readExact(len);
+    if (!payload) return null;
+    const info = JSON.parse(decoder.decode(payload)) as Record<string, unknown>;
+    const resume =
+      typeof info?.resume === "string" && /^[0-9a-f]{32}$/i.test(info.resume) ? info.resume.toLowerCase() : "";
+    const addr =
+      typeof info?.addr === "string" &&
+      info.addr.length < 512 &&
+      !/\s/.test(info.addr) &&
+      (isJsAddress(info.addr) || (info.addr as string).startsWith("tc"))
+        ? info.addr
+        : "";
+    const nodeKey =
+      typeof info?.nodeKey === "string" && info.nodeKey && info.nodeKey.length < 128 ? info.nodeKey : "";
+    return { addr, nodeKey, resume };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function handleIncomingConnection(conn: TransportConn): Promise<void> {
   const reader = new StreamReader(conn);
   let magic: Uint8Array | null;
   try {
@@ -1209,13 +1269,43 @@ async function handleIncomingConnection(conn: TransportConn): Promise<void> {
     await conn.close().catch(() => {});
     return;
   }
+
+  // If a session is currently active, only allow a new connection to take over when it
+  // presents the matching per-session resume token from this device's Settings QR/link.
+  if (session && !session.closed) {
+    if (!sessionResumeToken) {
+      await conn.close().catch(() => {});
+      return;
+    }
+    const hello = await waitForResumeHello(conn, reader);
+    if (!hello || !constantTimeEqual(hello.resume, sessionResumeToken)) {
+      await conn.close().catch(() => {});
+      return;
+    }
+    const oldSession = session;
+    session = null;
+    oldSession.destroy(null, null, "replaced", true);
+    sessionEnded = false;
+    stopAutoReconnect();
+    lastDropWasClean = false;
+    if (hello.addr) lastPeerAddress = hello.addr;
+    if (hello.nodeKey) lastPeerNodeKey = hello.nodeKey;
+    if (conn.peerNodeKey) lastPeerConnKey = conn.peerNodeKey;
+    session = new PairedSession(conn, reader, sessionHost);
+    syncView();
+    autoGrowComposer();
+    void session.startReadLoop();
+    return;
+  }
+
   attachSession(conn, reader);
 }
 
 async function connectToPeer(rawValue?: string, { silent = false }: { silent?: boolean } = {}): Promise<void> {
   if (connecting || session) return;
   if (!silent) clearAlert();
-  const address = normalizeAddress(rawValue ?? ui.peerInput.value);
+  const parsed = parseInviteInput(rawValue ?? ui.peerInput.value);
+  const address = parsed.address;
   if (!address) {
     if (!silent) showAlert("Enter a pairing code, address, or invite link first.");
     return;
@@ -1225,6 +1315,7 @@ async function connectToPeer(rawValue?: string, { silent = false }: { silent?: b
     if (!silent) showAlert("That doesn't look like a valid pairing code or address.");
     return;
   }
+  if (parsed.resumeToken) outgoingResumeToken = parsed.resumeToken;
   ui.peerInput.value = address;
   const controller = new AbortController();
   connectAbort = controller;
@@ -1331,6 +1422,31 @@ function inviteLink(): string {
   return `${location.origin}${location.pathname}${location.search}#${listener.address}`;
 }
 
+function settingsInviteLink(): string {
+  const base = inviteLink();
+  if (!base) return "";
+  const canResume = Boolean((session || (sessionEnded && timeline.length > 0)) && sessionResumeToken);
+  return canResume ? `${base}&r=${sessionResumeToken}` : base;
+}
+
+function syncSettingsPair(): void {
+  if (!listener?.address) {
+    ui.settingsPair.hidden = true;
+    return;
+  }
+  ui.settingsPair.hidden = false;
+  const code = engineMode === "js" ? runtime?.pairingCode || "" : "";
+  ui.settingsCodeBlock.hidden = !code;
+  if (code) ui.settingsPairingCode.textContent = code;
+  const inChat = Boolean(session || (sessionEnded && timeline.length > 0));
+  ui.settingsPairHint.textContent = inChat
+    ? "Scan the QR or open the link to continue this chat on a new tab or device."
+    : "Scan the QR or share this code to pair.";
+  if (ui.settingsDialog.open) {
+    renderQrSvg(ui.settingsQrCode, settingsInviteLink());
+  }
+}
+
 async function boot(mode: EngineMode = engineMode): Promise<void> {
   const seq = ++bootSeq;
   if (runtime) {
@@ -1386,6 +1502,7 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
         if (seq !== bootSeq) return;
         ui.pairingCode.textContent = code || "…";
         ui.codeBlock.hidden = !code;
+        syncSettingsPair();
       },
       onError: (err) => handleRuntimeError(err, seq),
     };
@@ -1426,6 +1543,7 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
       ui.pairingCode.textContent = runtime.pairingCode || "…";
     }
     renderQrSvg(ui.qrCode, inviteLink());
+    syncSettingsPair();
     ui.engineNotice.hidden = true;
     ui.detailNode.textContent = listener.nodeKey || "-";
     renderTransport();
@@ -1764,7 +1882,46 @@ ui.saveAllBtn.addEventListener("click", async () => {
 });
 
 ui.settingsBtn.addEventListener("click", () => {
-  if (!ui.settingsDialog.open) ui.settingsDialog.showModal();
+  syncSettingsPair();
+  if (!ui.settingsDialog.open) {
+    ui.settingsDialog.showModal();
+    renderQrSvg(ui.settingsQrCode, settingsInviteLink());
+  }
+});
+ui.settingsCopyCode.addEventListener("click", () => {
+  const code = runtime?.pairingCode;
+  if (!code) return;
+  navigator.clipboard?.writeText(code).then(
+    () => flashButton(ui.settingsCopyCode, "Copied"),
+    () => flashButton(ui.settingsCopyCode, "Failed", false),
+  );
+});
+ui.settingsPairingCode.addEventListener("click", () => {
+  const code = runtime?.pairingCode;
+  if (!code) return;
+  navigator.clipboard?.writeText(code).then(
+    () => {
+      flashButton(ui.settingsCopyCode, "Copied");
+      ui.settingsPairingCode.dataset.copied = "true";
+      setTimeout(() => { delete ui.settingsPairingCode.dataset.copied; }, 1200);
+    },
+    () => flashButton(ui.settingsCopyCode, "Failed", false),
+  );
+});
+ui.settingsCopyLink.addEventListener("click", () => {
+  const link = settingsInviteLink();
+  if (!link) return;
+  navigator.clipboard?.writeText(link).then(
+    () => flashButton(ui.settingsCopyLink, "Copied"),
+    () => flashButton(ui.settingsCopyLink, "Failed", false),
+  );
+});
+ui.settingsCopyAddr.addEventListener("click", () => {
+  if (!listener?.address) return;
+  navigator.clipboard?.writeText(listener.address).then(
+    () => flashButton(ui.settingsCopyAddr, "Copied"),
+    () => flashButton(ui.settingsCopyAddr, "Failed", false),
+  );
 });
 ui.settingsClose.addEventListener("click", () => ui.settingsDialog.close());
 ui.settingsDialog.addEventListener("click", (e) => {
@@ -1831,10 +1988,12 @@ const qrScanner = createQrScanner({
   clearAlert,
   normalizeAddress,
   detectAddressEngine,
-  onDetected: (address) => {
-    ui.peerInput.value = address;
+  onDetected: (rawInvite) => {
+    const parsed = parseInviteInput(rawInvite);
+    if (parsed.resumeToken) outgoingResumeToken = parsed.resumeToken;
+    ui.peerInput.value = parsed.address;
     updateConnectButton();
-    void connectToPeer(address);
+    void connectToPeer(rawInvite);
   },
 });
 
@@ -1863,12 +2022,13 @@ function applyHashAddress(): { address: string; targetEngine: EngineMode } | nul
     ui.pairView.classList.remove("has-invite");
     return null;
   }
-  const address = normalizeAddress(raw);
+  const { address, resumeToken } = parseInviteInput(raw);
   const targetEngine = detectAddressEngine(address);
   if (!targetEngine) {
     ui.pairView.classList.remove("has-invite");
     return null;
   }
+  if (resumeToken) outgoingResumeToken = resumeToken;
   consumeUrlHash();
   ui.peerInput.value = address;
   ui.pairView.classList.add("has-invite");
@@ -1945,6 +2105,9 @@ window.__catdrop = {
   },
   get inviteLink() {
     return inviteLink();
+  },
+  get settingsInviteLink() {
+    return settingsInviteLink();
   },
   connectToPeer,
   switchEngine: (m) => boot(m),

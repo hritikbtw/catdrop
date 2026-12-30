@@ -99,6 +99,14 @@ export function getUiRefs() {
     detailRegion: el<HTMLElement>("detail-region"),
     detailNode: el<HTMLElement>("detail-node"),
     detailTransport: el<HTMLElement>("detail-transport"),
+    settingsPair: el<HTMLDivElement>("settings-pair"),
+    settingsPairHint: el<HTMLSpanElement>("settings-pair-hint"),
+    settingsCodeBlock: el<HTMLDivElement>("settings-code-block"),
+    settingsPairingCode: el<HTMLButtonElement>("settings-pairing-code"),
+    settingsCopyCode: el<HTMLButtonElement>("settings-copy-code"),
+    settingsQrCode: el<HTMLDivElement>("settings-qr-code"),
+    settingsCopyLink: el<HTMLButtonElement>("settings-copy-link"),
+    settingsCopyAddr: el<HTMLButtonElement>("settings-copy-addr"),
   };
 }
 

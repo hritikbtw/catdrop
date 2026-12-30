@@ -263,12 +263,27 @@ export class StreamReader {
   }
 }
 
+export function makeResumeToken(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function constantTimeEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export function createAddressHelpers(
   isPairingCode: (raw: unknown) => boolean,
   normalizePairingCode: (raw: unknown) => string,
   isJsAddress: (raw: unknown) => boolean,
 ) {
-  function normalizeAddress(value: unknown): string {
+  function parseInviteInput(value: unknown): { address: string; resumeToken: string } {
     let text = String(value ?? "").trim();
     if (/^https?:\/\//i.test(text)) {
       const hash = text.split("#")[1];
@@ -280,9 +295,22 @@ export function createAddressHelpers(
         }
       }
     }
+    if (text.startsWith("#")) text = text.slice(1);
+    let resumeToken = "";
+    const ampIdx = text.indexOf("&");
+    if (ampIdx >= 0) {
+      const params = new URLSearchParams(text.slice(ampIdx + 1));
+      const r = params.get("r") || "";
+      if (/^[0-9a-f]{32}$/i.test(r)) resumeToken = r.toLowerCase();
+      text = text.slice(0, ampIdx);
+    }
     if (text.startsWith("tailcat=")) text = text.slice("tailcat=".length);
-    if (isPairingCode(text)) return normalizePairingCode(text);
-    return text.replace(/\s+/g, "");
+    const address = isPairingCode(text) ? normalizePairingCode(text) : text.replace(/\s+/g, "");
+    return { address, resumeToken };
+  }
+
+  function normalizeAddress(value: unknown): string {
+    return parseInviteInput(value).address;
   }
 
   function detectAddressEngine(address: string): EngineMode | null {
@@ -291,5 +319,5 @@ export function createAddressHelpers(
     return null;
   }
 
-  return { normalizeAddress, detectAddressEngine };
+  return { parseInviteInput, normalizeAddress, detectAddressEngine };
 }
