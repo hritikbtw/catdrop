@@ -169,12 +169,25 @@ function setDisconnectedLabel(label: string): void {
   }
 }
 
-function setSession(next: PairedSession | null): void {
-  if (next) {
-    appState = { _tag: "paired", session: next };
-  } else if (appState._tag === "paired") {
-    appState = { _tag: "ready" };
+function copyText(text: string | undefined, flashBtn: HTMLButtonElement, codeEl?: HTMLElement): void {
+  if (!text) return;
+  const nav = navigator.clipboard;
+  if (!nav?.writeText) {
+    flashButton(flashBtn, "Failed", false);
+    return;
   }
+  nav.writeText(text).then(
+    () => {
+      flashButton(flashBtn, "Copied");
+      if (codeEl) {
+        codeEl.dataset.copied = "true";
+        setTimeout(() => {
+          delete codeEl.dataset.copied;
+        }, 1200);
+      }
+    },
+    () => flashButton(flashBtn, "Failed", false),
+  );
 }
 
 const activePeers = new Map<string, PeerTransportInfo>();
@@ -1713,23 +1726,6 @@ function flashButton(btn: HTMLButtonElement, label: string, ok = true): void {
   );
 }
 
-async function copyPairingCode(flashTarget: HTMLElement): Promise<void> {
-  const code = runtime?.pairingCode;
-  if (!code) return;
-  try {
-    await navigator.clipboard.writeText(code);
-    flashButton(ui.copyCode, "Copied");
-    if (flashTarget === ui.pairingCode) {
-      ui.pairingCode.dataset.copied = "true";
-      setTimeout(() => {
-        delete ui.pairingCode.dataset.copied;
-      }, 1200);
-    }
-  } catch {
-    flashButton(ui.copyCode, "Failed", false);
-  }
-}
-
 function queueOfflineText(rawText: string): void {
   const text = String(rawText ?? "").replace(/\r\n?/g, "\n").trim();
   if (!text) return;
@@ -1787,6 +1783,7 @@ async function queueOfflineFile(file: File): Promise<void> {
     const thumb = await generateThumbnail(file);
     if (thumb && item.state === "waiting") {
       item.thumb = thumb;
+      refreshThumb(item);
     }
   } catch {}
 }
@@ -1808,12 +1805,8 @@ function submitChatMessage(): void {
 }
 
 ui.alertClose.addEventListener("click", clearAlert);
-ui.copyCode.addEventListener("click", () => {
-  void copyPairingCode(ui.copyCode);
-});
-ui.pairingCode.addEventListener("click", () => {
-  void copyPairingCode(ui.pairingCode);
-});
+ui.copyCode.addEventListener("click", () => copyText(runtime?.pairingCode, ui.copyCode));
+ui.pairingCode.addEventListener("click", () => copyText(runtime?.pairingCode, ui.copyCode, ui.pairingCode));
 ui.rotateCode.addEventListener("click", async () => {
   if (!runtime?.rotatePairingCode) return;
   ui.rotateCode.disabled = true;
@@ -1828,25 +1821,8 @@ ui.rotateCode.addEventListener("click", async () => {
     ui.rotateCode.disabled = false;
   }
 });
-ui.copyLink.addEventListener("click", async () => {
-  const link = inviteLink();
-  if (!link) return;
-  try {
-    await navigator.clipboard.writeText(link);
-    flashButton(ui.copyLink, "Copied");
-  } catch {
-    flashButton(ui.copyLink, "Failed", false);
-  }
-});
-ui.copyAddr.addEventListener("click", async () => {
-  if (!listener?.address) return;
-  try {
-    await navigator.clipboard.writeText(listener.address);
-    flashButton(ui.copyAddr, "Copied");
-  } catch {
-    flashButton(ui.copyAddr, "Failed", false);
-  }
-});
+ui.copyLink.addEventListener("click", () => copyText(inviteLink(), ui.copyLink));
+ui.copyAddr.addEventListener("click", () => copyText(listener?.address, ui.copyAddr));
 
 let peerInputJustFocused = false;
 ui.peerInput.addEventListener("focus", () => {
@@ -2011,41 +1987,12 @@ ui.settingsBtn.addEventListener("click", () => {
     renderQrSvg(ui.settingsQrCode, settingsInviteLink());
   }
 });
-ui.settingsCopyCode.addEventListener("click", () => {
-  const code = runtime?.pairingCode;
-  if (!code) return;
-  navigator.clipboard?.writeText(code).then(
-    () => flashButton(ui.settingsCopyCode, "Copied"),
-    () => flashButton(ui.settingsCopyCode, "Failed", false),
-  );
-});
-ui.settingsPairingCode.addEventListener("click", () => {
-  const code = runtime?.pairingCode;
-  if (!code) return;
-  navigator.clipboard?.writeText(code).then(
-    () => {
-      flashButton(ui.settingsCopyCode, "Copied");
-      ui.settingsPairingCode.dataset.copied = "true";
-      setTimeout(() => { delete ui.settingsPairingCode.dataset.copied; }, 1200);
-    },
-    () => flashButton(ui.settingsCopyCode, "Failed", false),
-  );
-});
-ui.settingsCopyLink.addEventListener("click", () => {
-  const link = settingsInviteLink();
-  if (!link) return;
-  navigator.clipboard?.writeText(link).then(
-    () => flashButton(ui.settingsCopyLink, "Copied"),
-    () => flashButton(ui.settingsCopyLink, "Failed", false),
-  );
-});
-ui.settingsCopyAddr.addEventListener("click", () => {
-  if (!listener?.address) return;
-  navigator.clipboard?.writeText(listener.address).then(
-    () => flashButton(ui.settingsCopyAddr, "Copied"),
-    () => flashButton(ui.settingsCopyAddr, "Failed", false),
-  );
-});
+ui.settingsCopyCode.addEventListener("click", () => copyText(runtime?.pairingCode, ui.settingsCopyCode));
+ui.settingsPairingCode.addEventListener("click", () =>
+  copyText(runtime?.pairingCode, ui.settingsCopyCode, ui.settingsPairingCode),
+);
+ui.settingsCopyLink.addEventListener("click", () => copyText(settingsInviteLink(), ui.settingsCopyLink));
+ui.settingsCopyAddr.addEventListener("click", () => copyText(listener?.address, ui.settingsCopyAddr));
 ui.settingsClose.addEventListener("click", () => ui.settingsDialog.close());
 ui.settingsDialog.addEventListener("click", (e) => {
   if (e.target === ui.settingsDialog) ui.settingsDialog.close();

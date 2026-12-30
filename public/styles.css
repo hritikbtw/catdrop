@@ -104,7 +104,7 @@ kbd {
   display: inline-block;
   padding: 0 4px;
   border: 1px solid var(--border-strong);
-  border-radius: 4px;
+  border-radius: 2px;
   background: var(--surface);
   color: var(--text-2);
   font: 500 10.5px/1.45 var(--mono);
@@ -200,7 +200,7 @@ body.in-session {
   height: 36px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: 3px;
   background: transparent;
   color: var(--text-2);
   cursor: pointer;
@@ -390,7 +390,7 @@ body.in-session {
   margin-bottom: 12px;
   padding: 10px 12px;
   border: 1px solid var(--error-border);
-  border-radius: 8px;
+  border-radius: 3px;
   background: var(--error-bg);
   color: var(--error);
   font-size: 13px;
@@ -402,7 +402,7 @@ body.in-session {
 
 .workspace {
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 4px;
   background: var(--surface);
   overflow: hidden;
 }
@@ -453,7 +453,7 @@ body.in-session {
   gap: 9px;
   padding: 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 3px;
   background: var(--surface-subtle);
   color: var(--text-2);
   font-size: 12.5px;
@@ -499,7 +499,7 @@ body.in-session {
   align-items: center;
   padding: 0 11px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: 3px;
   background: var(--surface-subtle);
   font: 600 14px/1 var(--mono);
   letter-spacing: -0.01em;
@@ -550,7 +550,7 @@ body.in-session {
   aspect-ratio: 1;
   padding: 4px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 2px;
   background: #ffffff;
 }
 
@@ -619,7 +619,7 @@ body.in-session {
 
 .address-box {
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 3px;
   background: var(--surface-subtle);
   padding: 9px 10px;
 }
@@ -706,7 +706,7 @@ body.in-session {
   align-self: center;
   margin: 6px 0 2px;
   padding: 3px 10px;
-  border-radius: 999px;
+  border-radius: 2px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   font-size: 11px;
@@ -755,7 +755,7 @@ body.in-session {
   margin-bottom: 2px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: 3px;
   background: transparent;
   color: var(--text-3);
   cursor: pointer;
@@ -787,7 +787,7 @@ body.in-session {
   position: relative;
   min-width: 60px;
   padding: 8px 12px 7px;
-  border-radius: 18px;
+  border-radius: 4px;
   font-size: 14.5px;
   line-height: 1.42;
   white-space: pre-wrap;
@@ -796,30 +796,30 @@ body.in-session {
 
 .chat-row[data-dir="in"] .chat-bubble {
   background: var(--msg-in-bg);
-  border-bottom-left-radius: 5px;
+  border-bottom-left-radius: 2px;
   color: var(--msg-in-text);
 }
 
 .chat-row[data-dir="in"].has-next-same .chat-bubble {
-  border-bottom-left-radius: 18px;
+  border-bottom-left-radius: 2px;
 }
 
 .chat-row[data-dir="in"].grouped .chat-bubble {
-  border-top-left-radius: 8px;
+  border-top-left-radius: 2px;
 }
 
 .chat-row[data-dir="out"] .chat-bubble {
   background: var(--msg-out-bg);
-  border-bottom-right-radius: 5px;
+  border-bottom-right-radius: 2px;
   color: var(--msg-out-text);
 }
 
 .chat-row[data-dir="out"].has-next-same .chat-bubble {
-  border-bottom-right-radius: 18px;
+  border-bottom-right-radius: 2px;
 }
 
 .chat-row[data-dir="out"].grouped .chat-bubble {
-  border-top-right-radius: 8px;
+  border-top-right-radius: 2px;
 }
 
 .chat-row[data-state="error"] .chat-bubble {
@@ -911,7 +911,7 @@ body.in-session {
   gap: 6px;
   padding: 20px;
   border: 1.5px dashed var(--text);
-  border-radius: 12px;
+  border-radius: 4px;
   background: var(--surface);
   background: color-mix(in srgb, var(--surface) 92%, transparent);
   color: var(--text);
@@ -955,7 +955,7 @@ body.in-session {
   gap: 4px;
   padding: 4px 5px 4px 5px;
   border: 1px solid var(--border-strong);
-  border-radius: 24px;
+  border-radius: 4px;
   background: var(--surface-subtle);
   transition: border-color 0.12s ease, background-color 0.12s ease;
 }
@@ -974,7 +974,7 @@ body.in-session {
   height: 34px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: 3px;
   background: transparent;
   color: var(--text-2);
   cursor: pointer;
@@ -1019,7 +1019,7 @@ body.in-session {
   height: 34px;
   padding: 0;
   border: 0;
-  border-radius: 999px;
+  border-radius: 3px;
   background: var(--msg-out-bg);
   color: var(--msg-out-text);
   cursor: pointer;
@@ -1096,7 +1096,7 @@ body.in-session {
   height: 32px;
   padding: 0 11px;
   border: 1px solid var(--border-strong);
-  border-radius: 6px;
+  border-radius: 3px;
   background: var(--surface);
   color: var(--text);
   font: inherit;
@@ -1194,7 +1194,7 @@ body.in-session {
   display: flex;
   align-items: stretch;
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: 3px;
   background: var(--surface);
   overflow: hidden;
   transition: border-color 0.1s ease;
@@ -1281,7 +1281,7 @@ body.in-session {
   margin: 0;
   padding: 20px 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 3px;
   text-align: center;
   font-size: 12.5px;
   color: var(--text-3);
@@ -1294,7 +1294,7 @@ body.in-session {
   margin: 0;
   padding: 0;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 3px;
   background: var(--surface);
   overflow: hidden;
 }
@@ -1309,7 +1309,7 @@ body.in-session {
   width: min(100%, 310px);
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: 4px;
   background: var(--surface);
   overflow: hidden;
 }
@@ -1380,7 +1380,7 @@ body.in-session {
   height: 44px;
   padding: 0;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 3px;
   background: var(--surface-subtle);
   color: var(--text-2);
   overflow: hidden;
@@ -1480,7 +1480,7 @@ button.file-thumb:hover {
   justify-content: center;
   width: 24px;
   height: 24px;
-  border-radius: 999px;
+  border-radius: 3px;
   color: var(--ok);
   animation: checkPop 0.22s ease-out;
 }
@@ -1565,7 +1565,7 @@ button.file-thumb:hover {
 .details {
   margin-top: 12px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 3px;
   background: var(--surface);
 }
 
@@ -1629,7 +1629,7 @@ button.file-thumb:hover {
   display: inline-flex;
   padding: 2px;
   border: 1px solid var(--border-strong);
-  border-radius: 7px;
+  border-radius: 3px;
   background: var(--surface-subtle);
 }
 
@@ -1637,7 +1637,7 @@ button.file-thumb:hover {
   height: 26px;
   padding: 0 10px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 2px;
   background: transparent;
   color: var(--text-2);
   font: inherit;
@@ -1699,7 +1699,7 @@ button.file-thumb:hover {
   position: relative;
   width: 34px;
   height: 20px;
-  border-radius: 999px;
+  border-radius: 3px;
   border: 1px solid var(--border-strong);
   background: var(--surface-subtle);
   transition: background-color 0.15s ease, border-color 0.15s ease;
@@ -1712,7 +1712,7 @@ button.file-thumb:hover {
   left: 2px;
   width: 14px;
   height: 14px;
-  border-radius: 50%;
+  border-radius: 2px;
   background: var(--text-3);
   transition: transform 0.15s ease, background-color 0.15s ease;
 }
@@ -1837,7 +1837,7 @@ button.file-thumb:hover {
   max-height: 90dvh;
   padding: 0;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 4px;
   background: var(--surface);
   color: var(--text);
   overflow: hidden;
@@ -1878,7 +1878,7 @@ button.file-thumb:hover {
   width: 32px;
   height: 32px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 3px;
   background: transparent;
   color: var(--text-3);
   cursor: pointer;
@@ -1913,7 +1913,7 @@ button.file-thumb:hover {
   width: 100%;
   aspect-ratio: 4 / 3;
   overflow: hidden;
-  border-radius: 8px;
+  border-radius: 3px;
   background: #000000;
 }
 
@@ -1938,10 +1938,10 @@ button.file-thumb:hover {
   border-style: solid;
 }
 
-.scanner-reticle span:nth-child(1) { top: 0; left: 0; border-width: 2px 0 0 2px; border-top-left-radius: 4px; }
-.scanner-reticle span:nth-child(2) { top: 0; right: 0; border-width: 2px 2px 0 0; border-top-right-radius: 4px; }
-.scanner-reticle span:nth-child(3) { bottom: 0; left: 0; border-width: 0 0 2px 2px; border-bottom-left-radius: 4px; }
-.scanner-reticle span:nth-child(4) { bottom: 0; right: 0; border-width: 0 2px 2px 0; border-bottom-right-radius: 4px; }
+.scanner-reticle span:nth-child(1) { top: 0; left: 0; border-width: 2px 0 0 2px; border-top-left-radius: 2px; }
+.scanner-reticle span:nth-child(2) { top: 0; right: 0; border-width: 2px 2px 0 0; border-top-right-radius: 2px; }
+.scanner-reticle span:nth-child(3) { bottom: 0; left: 0; border-width: 0 0 2px 2px; border-bottom-left-radius: 2px; }
+.scanner-reticle span:nth-child(4) { bottom: 0; right: 0; border-width: 0 2px 2px 0; border-bottom-right-radius: 2px; }
 
 .scanner-status {
   margin: 10px 0 0;
@@ -1990,7 +1990,7 @@ button.file-thumb:hover {
   display: block;
   max-width: 100%;
   max-height: 76vh;
-  border-radius: 6px;
+  border-radius: 2px;
   object-fit: contain;
 }
 

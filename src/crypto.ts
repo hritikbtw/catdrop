@@ -1,6 +1,3 @@
-import { Effect } from "effect";
-import { AddressError, CryptoError } from "./types";
-
 export const ADDR_PREFIX = "cd1";
 export const GCM_PKT_TAG = 0xa5;
 
@@ -14,15 +11,6 @@ export function getNacl() {
   }
   return nacl;
 }
-
-export const getNaclEffect = Effect.try({
-  try: getNacl,
-  catch: (cause) =>
-    new CryptoError({
-      message: cause instanceof Error ? cause.message : "Crypto library failed to load",
-      cause,
-    }),
-});
 
 export function concatBytes(...parts: Uint8Array[]): Uint8Array {
   let total = 0;
@@ -85,7 +73,7 @@ export interface ParsedJsAddress {
 export function parseAddress(raw: string): ParsedJsAddress {
   const parts = String(raw || "").trim().split(".");
   if (parts.length !== 4 || parts[0] !== ADDR_PREFIX) {
-    throw new Error("Invalid CatDrop JS address");
+    throw new Error("Invalid Telepathy JS address");
   }
   const regionId = Number(parts[1]);
   if (!Number.isInteger(regionId) || regionId <= 0) {
@@ -98,15 +86,6 @@ export function parseAddress(raw: string): ParsedJsAddress {
   }
   return { regionId, pubKey, psk, pubKeyHex: toHex(pubKey) };
 }
-
-export const parseAddressEffect = (raw: string): Effect.Effect<ParsedJsAddress, AddressError> =>
-  Effect.try({
-    try: () => parseAddress(raw),
-    catch: (cause) =>
-      new AddressError({
-        message: cause instanceof Error ? cause.message : "Invalid CatDrop JS address",
-      }),
-  });
 
 function makeCounterNonce(counter: number): Uint8Array {
   const nonce = new Uint8Array(24);

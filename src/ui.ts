@@ -226,7 +226,7 @@ export function transferStatusText(item: TransferItem): string {
   if (item.dir === "out") {
     switch (item.state) {
       case "waiting":
-        return "Waiting for peer to save";
+        return "Waiting for peer";
       case "sending":
         if (item.size > 0 && item.transferred >= item.size) return `Finishing… · ${fmtBytes(item.size)}`;
         return `${pct}% · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)} · ${fmtRate(item.rate)}${eta ? ` · ${eta}` : ""}`;

@@ -58,8 +58,6 @@ export interface StreamConnOptions {
   onCtrl: (msg: Record<string, unknown>) => void;
   onData: (seq: number, chunk: Uint8Array) => void;
   onClose?: () => void;
-  onFallbackDerp?: () => void;
-  onPeerDerpGoneFallback?: () => void;
   getDerpWindow?: (() => number) | null;
   onEnsureDerpLanes?: (() => void) | null;
 }

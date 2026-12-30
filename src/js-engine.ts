@@ -597,12 +597,6 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         onEnsureDerpLanes: () => {
           if (sessionObj) ensureTxLanes(sessionObj, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
         },
-        onFallbackDerp: () => {
-          if (!stream.closed) setPeerState(peerNodeKey, { state: "derp" });
-        },
-        onPeerDerpGoneFallback: () => {
-          schedulePeerGoneFail(stream, "Connection lost.");
-        },
         onClose: () => {
           closeTxLanes(txLanes);
           sessions.delete(sid);
@@ -1097,19 +1091,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         const handler = client.packetHandlers.get(primaryHex);
         if (handler) handler(pkt);
       },
-      onPeerGone: (pubKey) => {
-        const rawHex = toHex(pubKey);
-        if (laneAliases.has(rawHex)) return;
-        const peerNodeKey = `js:${rawHex}`;
-        for (const s of sessions.values()) {
-          if (s.stream.peerNodeKey !== peerNodeKey || s.stream.remoteFin || s.stream.closed) continue;
-          if (!s.stream.usingDC) {
-            schedulePeerGoneFail(s.stream, "Connection lost.");
-          } else {
-            s.stream.markPeerDerpGone();
-          }
-        }
-      },
+      onPeerGone: handlePeerGone,
       onClose: () => {
         if (dialClients.get(regionId) === client) {
           if (!closed && hasActiveSessionForRegion(regionId)) {
@@ -1375,12 +1357,6 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         getDerpWindow: () => getTxWindow(txLanes),
         onEnsureDerpLanes: () => {
           if (session) ensureTxLanes(session, () => dialClients.get(dialRegionId)?.url || null);
-        },
-        onFallbackDerp: () => {
-          if (!stream.closed) setPeerState(peerNodeKey, { state: "derp" });
-        },
-        onPeerDerpGoneFallback: () => {
-          schedulePeerGoneFail(stream, "Connection lost.");
         },
         onClose: () => {
           closeTxLanes(txLanes);

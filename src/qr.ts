@@ -11,7 +11,7 @@ export function renderQrSvg(container: HTMLElement, link: string): void {
       cellSize: 4,
       margin: 6,
       scalable: true,
-      alt: "QR code to pair with CatDrop",
+      alt: "QR code to pair with Telepathy",
     });
   } catch {
     container.textContent = "QR unavailable";
@@ -106,7 +106,7 @@ export function createQrScanner(deps: QrScannerDeps) {
         if (!deps.detectAddressEngine(address)) {
           rejectedScanText = value;
           rejectedScanAt = now;
-          deps.status.textContent = "That QR code is not a CatDrop address. Keep scanning…";
+          deps.status.textContent = "That QR code is not a Telepathy address. Keep scanning…";
           return;
         }
         stop();
