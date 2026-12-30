@@ -398,7 +398,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       }
       if (st === "connected") {
         clearGrace();
-        stream.dcRestarting = false;
+        stream.setDcRestarting(false);
         void readPeerStats(pc, peerNodeKey).then((stats) => {
           if (stats && !stream.closed && stream.usingDC && stream.pc === pc) {
             setPeerState(peerNodeKey, stats);
@@ -427,7 +427,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     const { stream } = session;
     const pc = stream.pc;
     if (!pc || stream.dcRestarting) return;
-    stream.dcRestarting = true;
+    stream.setDcRestarting(true);
     setPeerState(stream.peerNodeKey, { state: "connecting" });
     if (session.isDialer) {
       pc.createOffer({ iceRestart: true })
@@ -437,14 +437,14 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
           session.sendCtrl({ type: "offer", restart: true, sdp: pc.localDescription.toJSON() });
         })
         .catch(() => {
-          stream.dcRestarting = false;
+          stream.setDcRestarting(false);
           stream.fallbackToDerp(true);
         });
     } else {
       try {
         session.sendCtrl({ type: "ice-restart-req" });
       } catch {
-        stream.dcRestarting = false;
+        stream.setDcRestarting(false);
       }
     }
   }
@@ -649,7 +649,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         }
         try {
           const pc = stream.pc;
-          stream.dcRestarting = true;
+          stream.setDcRestarting(true);
           await pc.setRemoteDescription(sdp);
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
@@ -726,7 +726,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       if (!s.stream.usingDC) {
         schedulePeerGoneFail(s.stream, "Connection lost.");
       } else {
-        s.stream.peerDerpGone = true;
+        s.stream.markPeerDerpGone();
       }
     }
   }
@@ -1096,7 +1096,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
           if (!s.stream.usingDC) {
             schedulePeerGoneFail(s.stream, "Connection lost.");
           } else {
-            s.stream.peerDerpGone = true;
+            s.stream.markPeerDerpGone();
           }
         }
       },

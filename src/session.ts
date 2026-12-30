@@ -44,13 +44,27 @@ import {
 import { isJsAddress } from "./crypto";
 import { generateThumbnail, triggerDownload } from "./ui";
 import type {
+  IncomingTransfer,
   ListenerInfo,
+  OutgoingTransfer,
   TextItem,
   TimelineItem,
   TransferItem,
   TransportConn,
   TransportState,
+  WritableLike,
 } from "./types";
+
+function getTargetWritable(item: IncomingTransfer): WritableLike | null {
+  return item.target._tag === "opfs" || item.target._tag === "picker" ? item.target.writable : null;
+}
+
+function hasTargetBacking(item: IncomingTransfer): boolean {
+  if (item.size === 0) return true;
+  if (item.target._tag === "opfs" || item.target._tag === "picker") return true;
+  if (item.target._tag === "memory") return item.target.chunks.length > 0;
+  return false;
+}
 
 interface PriorityEntry {
   packet: Uint8Array;
@@ -96,13 +110,13 @@ export class PairedSession {
   public closed = false;
   public localBye = false;
 
-  public readonly outgoing = new Map<number, TransferItem>();
-  public readonly incoming = new Map<number, TransferItem>();
+  public readonly outgoing = new Map<number, OutgoingTransfer>();
+  public readonly incoming = new Map<number, IncomingTransfer>();
   public readonly unackedTexts = new Map<number, UnackedTextEntry>();
 
   private readonly host: SessionHost;
   private readonly priorityQueue: PriorityEntry[] = [];
-  private readonly activeOutgoing: TransferItem[] = [];
+  private readonly activeOutgoing: OutgoingTransfer[] = [];
   private rrCursor = 0;
   private pumpRunning = false;
   private pumpQueued = false;
@@ -277,7 +291,7 @@ export class PairedSession {
     }
   }
 
-  private findOutgoingByTid(tid: string | null | undefined, fileId: number | null = null): TransferItem | null {
+  private findOutgoingByTid(tid: string | null | undefined, fileId: number | null = null): OutgoingTransfer | null {
     if (tid) {
       for (const it of this.outgoing.values()) {
         if (it.tid === tid) return it;
@@ -290,7 +304,7 @@ export class PairedSession {
     return null;
   }
 
-  private findIncomingByTid(tid: string | null | undefined, fileId: number | null = null): TransferItem | null {
+  private findIncomingByTid(tid: string | null | undefined, fileId: number | null = null): IncomingTransfer | null {
     if (tid) {
       for (const it of this.incoming.values()) {
         if (it.tid === tid) return it;
@@ -332,10 +346,7 @@ export class PairedSession {
             await item.flushPromise.catch(() => {});
             if (this.closed) return;
           }
-          if (
-            (item.writtenBytes || 0) >= item.size &&
-            (item.size === 0 || item.writable || item.opfsHandle || item.chunks?.length)
-          ) {
+          if ((item.writtenBytes || 0) >= item.size && hasTargetBacking(item)) {
             item.transferred = item.writtenBytes || 0;
             item.state = "finishing";
             void this.finishIncomingFile(item);
@@ -351,8 +362,9 @@ export class PairedSession {
     }
   }
 
-  private flushWriteBatch(item: TransferItem): void {
-    if (!item || !item.writable || !item.writeBatch || !item.writeBatch.length) return;
+  private flushWriteBatch(item: IncomingTransfer): void {
+    const writable = getTargetWritable(item);
+    if (!item || !writable || !item.writeBatch || !item.writeBatch.length) return;
     const batch = item.writeBatch;
     const batchLen = item.writeBatchLen || 0;
     item.writeBatch = [];
@@ -371,8 +383,9 @@ export class PairedSession {
     item.pendingWriteBytes = (item.pendingWriteBytes || 0) + batchLen;
     item.writeChain = (item.writeChain || Promise.resolve())
       .then(async () => {
-        if (!item.writable || item.writeAborted) return;
-        await item.writable.write(chunk as Uint8Array<ArrayBuffer>);
+        const w = getTargetWritable(item);
+        if (!w || item.writeAborted) return;
+        await w.write(chunk as Uint8Array<ArrayBuffer>);
         item.writtenBytes = (item.writtenBytes || 0) + batchLen;
       })
       .catch((err) => {
@@ -383,7 +396,7 @@ export class PairedSession {
       });
   }
 
-  private reportProgress(item: TransferItem, force = false): void {
+  private reportProgress(item: IncomingTransfer, force = false): void {
     if (this.closed || item.dir !== "in" || item.state !== "receiving") return;
     const now = performance.now();
     if (!force && now - (item.lastProgAt || 0) < PROG_REPORT_MS) return;
@@ -420,7 +433,7 @@ export class PairedSession {
     if (!fromRemote && !this.closed) {
       void this.sendFrame(F_PAUSE, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid }))).catch(() => {});
     }
-    if (item.writable) {
+    if (getTargetWritable(item)) {
       this.flushWriteBatch(item);
       item.flushPromise = (item.writeChain || Promise.resolve()).finally(() => {
         item.transferred = item.writtenBytes || 0;
@@ -453,10 +466,7 @@ export class PairedSession {
       await item.flushPromise.catch(() => {});
       if (this.closed || item.state !== "paused") return;
     }
-    if (
-      (item.writtenBytes || 0) >= item.size &&
-      (item.size === 0 || item.writable || item.opfsHandle || item.chunks?.length)
-    ) {
+    if ((item.writtenBytes || 0) >= item.size && hasTargetBacking(item)) {
       item.transferred = item.writtenBytes || 0;
       item.state = "finishing";
       void this.finishIncomingFile(item);
@@ -464,14 +474,14 @@ export class PairedSession {
     }
     const offset = item.writtenBytes || 0;
     try {
-      if (item.writable && !item.writeAborted) {
-        if (typeof item.writable.seek === "function") await item.writable.seek(offset);
-      } else if (item.opfsHandle) {
-        item.writable = await item.opfsHandle.createWritable({ keepExistingData: true });
-        if (typeof item.writable.seek === "function") await item.writable.seek(offset);
-      } else if (item.saveHandle) {
-        item.writable = await item.saveHandle.createWritable({ keepExistingData: true });
-        if (typeof item.writable.seek === "function") await item.writable.seek(offset);
+      if (item.target._tag === "opfs" || item.target._tag === "picker") {
+        if (item.target.writable && !item.writeAborted) {
+          if (typeof item.target.writable.seek === "function") await item.target.writable.seek(offset);
+        } else {
+          const w = await item.target.handle.createWritable({ keepExistingData: true });
+          item.target.writable = w;
+          if (typeof w.seek === "function") await w.seek(offset);
+        }
       } else {
         truncateMemoryChunks(item, offset);
       }
@@ -563,7 +573,7 @@ export class PairedSession {
     });
   }
 
-  private startPrefetch(item: TransferItem): void {
+  private startPrefetch(item: OutgoingTransfer): void {
     if (!item || !item.file || item.prefetch || item.sendDone || item.state !== "sending") return;
     const off = item.slab ? (item.slabOff || 0) + item.slab.length : item.sendOff || 0;
     if (off >= item.size) return;
@@ -572,7 +582,7 @@ export class PairedSession {
     item.prefetch = item.file.slice(off, end).arrayBuffer();
   }
 
-  private pickNextOutgoing(): TransferItem | null {
+  private pickNextOutgoing(): OutgoingTransfer | null {
     for (let i = this.activeOutgoing.length - 1; i >= 0; i -= 1) {
       const it = this.activeOutgoing[i];
       if (it.state !== "sending" || it.sendDone) {
@@ -584,7 +594,7 @@ export class PairedSession {
     if (!this.activeOutgoing.length) return null;
 
     // Small-file fast lane: shortest remaining <= 256 KB jumps ahead of large transfers.
-    let bestSmall: TransferItem | null = null;
+    let bestSmall: OutgoingTransfer | null = null;
     let bestRem = Infinity;
     for (const it of this.activeOutgoing) {
       const rem = it.size - (it.sendOff || 0);
@@ -612,7 +622,7 @@ export class PairedSession {
     }
   }
 
-  private async readSlabChunk(item: TransferItem, chunkSize: number): Promise<Uint8Array> {
+  private async readSlabChunk(item: OutgoingTransfer, chunkSize: number): Promise<Uint8Array> {
     const sendOff = item.sendOff || 0;
     if (item.slab && sendOff >= (item.slabOff || 0) && sendOff < (item.slabOff || 0) + item.slab.length) {
       const rel = sendOff - (item.slabOff || 0);
@@ -902,7 +912,7 @@ export class PairedSession {
       }
       if (this.incoming.get(fileId)) return;
       const ts = typeof meta.ts === "number" && Number.isFinite(meta.ts) ? meta.ts : Date.now();
-      const item: TransferItem = {
+      const item: IncomingTransfer = {
         kind: "file",
         dir: "in",
         fileId,
@@ -925,11 +935,7 @@ export class PairedSession {
         pauseReason: "",
         manualPause: false,
         autoResume: true,
-        storage: null,
-        saveHandle: null,
-        opfsName: null,
-        opfsHandle: null,
-        writable: null,
+        target: { _tag: "none" },
         writeAborted: false,
         writeChain: Promise.resolve(),
         flushPromise: null,
@@ -938,7 +944,6 @@ export class PairedSession {
         pendingWriteBytes: 0,
         writeError: null,
         lastProgAt: 0,
-        chunks: [],
         meter: null,
         startedAt: 0,
         lastUi: 0,
@@ -1121,14 +1126,14 @@ export class PairedSession {
       }
       try {
         const n = payload.length;
-        if (item.writable) {
+        if (item.target._tag === "opfs" || item.target._tag === "picker") {
           if ((item.pendingWriteBytes || 0) >= MAX_INCOMING_PENDING_WRITE) {
             await item.writeChain;
             if (item.writeError) {
               await this.failIncomingFile(item, item.writeError);
               return;
             }
-            if (item.state !== "receiving" || !item.writable) return;
+            if (item.state !== "receiving" || !getTargetWritable(item)) return;
           }
           const view = payload.buffer.byteLength > payload.byteLength * 2 ? payload.slice() : payload;
           item.writeBatch = item.writeBatch || [];
@@ -1138,9 +1143,8 @@ export class PairedSession {
           if (item.writeBatchLen >= WRITE_BATCH_BYTES || item.stagedBytes >= item.size) {
             this.flushWriteBatch(item);
           }
-        } else {
-          item.chunks = item.chunks || [];
-          item.chunks.push(payload.buffer.byteLength > payload.byteLength * 2 ? payload.slice() : payload);
+        } else if (item.target._tag === "memory") {
+          item.target.chunks.push(payload.buffer.byteLength > payload.byteLength * 2 ? payload.slice() : payload);
           item.writtenBytes = (item.writtenBytes || 0) + n;
           item.stagedBytes = (item.stagedBytes || 0) + n;
         }
@@ -1296,34 +1300,36 @@ export class PairedSession {
     }
   }
 
-  async finishIncomingFile(item: TransferItem): Promise<void> {
+  async finishIncomingFile(item: IncomingTransfer): Promise<void> {
     if ((item.stagedBytes || 0) !== item.size) {
       await this.failIncomingFile(item, `Received ${item.stagedBytes || 0} of ${item.size} bytes`);
       return;
     }
     try {
-      if (item.writable) {
+      const target = item.target;
+      if (target._tag === "opfs" || target._tag === "picker") {
         this.flushWriteBatch(item);
         if (item.writeChain) await item.writeChain;
         if (item.writeError) {
           await this.failIncomingFile(item, item.writeError);
           return;
         }
-        if (item.writeAborted || item.state !== "finishing" || !item.writable) return;
-        await item.writable.close();
-        item.writable = null;
+        if (item.writeAborted || item.state !== "finishing" || !target.writable) return;
+        await target.writable.close();
+        target.writable = null;
         item.transferred = item.writtenBytes || 0;
-        if (item.storage === "picker" && item.saveHandle) {
-          if (isImageType(item.type, item.name) && typeof item.saveHandle.getFile === "function") {
+        if (target._tag === "picker") {
+          if (isImageType(item.type, item.name) && typeof target.handle.getFile === "function") {
             try {
-              const savedFile = await item.saveHandle.getFile();
+              const savedFile = await target.handle.getFile();
               if (item.writeAborted || item.state !== "finishing") return;
               item.previewUrl = URL.createObjectURL(savedFile);
               this.host.refreshThumb(item);
             } catch {}
           }
-        } else if (item.storage === "opfs" && item.opfsHandle?.getFile) {
-          const file = await item.opfsHandle.getFile();
+          item.target = { _tag: "none" };
+        } else if (target.handle.getFile) {
+          const file = await target.handle.getFile();
           if (item.writeAborted || item.state !== "finishing") return;
           const isImg = isImageType(item.type, item.name);
           if (isImg) {
@@ -1332,22 +1338,18 @@ export class PairedSession {
           }
           triggerDownload(file, item.name);
           if (!isImg) {
-            const partName = item.opfsName;
-            item.opfsName = null;
-            item.opfsHandle = null;
-            if (partName) {
-              const keepMs = Math.max(60_000, Math.min(10 * 60_000, Math.ceil(item.size / (5 * 1024 * 1024)) * 1000));
-              setTimeout(() => {
-                void opfsRemovePart(partName);
-              }, keepMs);
-            }
+            const partName = target.name;
+            item.target = { _tag: "none" };
+            const keepMs = Math.max(60_000, Math.min(10 * 60_000, Math.ceil(item.size / (5 * 1024 * 1024)) * 1000));
+            setTimeout(() => {
+              void opfsRemovePart(partName);
+            }, keepMs);
           }
         }
-        item.saveHandle = null;
-      } else {
+      } else if (target._tag === "memory") {
         if (item.writeAborted || item.state !== "finishing") return;
-        const blob = new Blob((item.chunks || []) as Uint8Array<ArrayBuffer>[], { type: item.type });
-        item.chunks = [];
+        const blob = new Blob(target.chunks as Uint8Array<ArrayBuffer>[], { type: item.type });
+        target.chunks = [];
         if (isImageType(item.type, item.name)) {
           item.previewUrl = URL.createObjectURL(blob);
           this.host.refreshThumb(item);
@@ -1373,7 +1375,7 @@ export class PairedSession {
     } catch {}
   }
 
-  async failIncomingFile(item: TransferItem, message: string): Promise<void> {
+  async failIncomingFile(item: IncomingTransfer, message: string): Promise<void> {
     item.writeAborted = true;
     item.state = "error";
     if (item.writeChain) await item.writeChain.catch(() => {});
@@ -1445,7 +1447,7 @@ export class PairedSession {
         item.state = "paused";
         item.autoResume = !item.manualPause;
         if (!item.manualPause) item.pauseReason = "Waiting for reconnect";
-        if (item.writable) {
+        if (getTargetWritable(item)) {
           this.flushWriteBatch(item);
           item.flushPromise = (item.writeChain || Promise.resolve()).finally(() => {
             item.transferred = item.writtenBytes || 0;

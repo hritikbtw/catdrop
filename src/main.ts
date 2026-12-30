@@ -43,8 +43,11 @@ import type {
   EngineCallbacks,
   EngineMode,
   FileHandleLike,
+  IncomingTransfer,
   ListenerInfo,
+  OutgoingTransfer,
   PeerTransportInfo,
+  StorageTarget,
   TextItem,
   TimelineItem,
   TransferItem,
@@ -83,11 +86,29 @@ interface TailcatModule {
   createTailcat: (opts: { webRTC: Record<string, unknown> } & EngineCallbacks) => Promise<TransportEngine>;
 }
 
+type AppState =
+  | { readonly _tag: "booting"; readonly mode: EngineMode }
+  | { readonly _tag: "fatal"; readonly mode: EngineMode; readonly message: string }
+  | { readonly _tag: "ready" }
+  | {
+      readonly _tag: "connecting";
+      readonly abort: AbortController;
+      readonly priorEnded: boolean;
+      readonly silent: boolean;
+      readonly retry: Fiber.Fiber<void, never> | null;
+    }
+  | { readonly _tag: "paired"; readonly session: PairedSession }
+  | {
+      readonly _tag: "disconnected";
+      readonly reason: string;
+      readonly clean: boolean;
+      readonly retry: Fiber.Fiber<void, never> | null;
+    }
+  | { readonly _tag: "closing" };
+
 let runtime: TransportEngine | null = null;
 let listener: ListenerInfo | null = null;
-let session: PairedSession | null = null;
-let sessionEnded = false;
-let disconnectedLabel = "Peer disconnected.";
+let appState: AppState = { _tag: "booting", mode: "js" };
 let lastPeerAddress = "";
 let lastPeerNodeKey = "";
 let lastPeerConnKey = "";
@@ -97,10 +118,7 @@ let pendingReconnect: PendingReconnectSnapshot | null = null;
 let previewCurrentItem: TransferItem | null = null;
 let engineMode: EngineMode = "js";
 let bootSeq = 0;
-let fatalError: string | null = null;
-let closing = false;
-let connecting = false;
-let connectAbort: AbortController | null = null;
+
 const OPFS_PICKER_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024;
 const hasSavePicker = typeof globalThis.showSaveFilePicker === "function";
 ui.savePickerRow.hidden = !hasSavePicker;
@@ -115,8 +133,49 @@ const AUTO_RECONNECT_DELAYS_MS = [1000, 2000, 3000, 5000, 8000, 10_000, 10_000, 
 const AUTO_RECONNECT_FOLLOWER_STAGGER_MS = 2500;
 const AUTO_RECONNECT_DIAL_TIMEOUT_MS = 12_000;
 
-let autoReconnectFiber: Fiber.Fiber<void, never> | null = null;
-let lastDropWasClean = false;
+function getSession(): PairedSession | null {
+  return appState._tag === "paired" ? appState.session : null;
+}
+
+function isSessionEnded(): boolean {
+  return appState._tag === "disconnected" || (appState._tag === "connecting" && appState.priorEnded);
+}
+
+function isConnecting(): boolean {
+  return appState._tag === "connecting";
+}
+
+function isClosing(): boolean {
+  return appState._tag === "closing";
+}
+
+function getRetryFiber(): Fiber.Fiber<void, never> | null {
+  return appState._tag === "disconnected" || appState._tag === "connecting" ? appState.retry : null;
+}
+
+function isLastDropClean(): boolean {
+  return appState._tag === "disconnected" ? appState.clean : false;
+}
+
+function getDisconnectedLabel(): string {
+  if (appState._tag === "disconnected") return appState.reason;
+  if (appState._tag === "connecting" && appState.priorEnded) return "Reconnecting…";
+  return "Peer disconnected.";
+}
+
+function setDisconnectedLabel(label: string): void {
+  if (appState._tag === "disconnected") {
+    appState = { ...appState, reason: label };
+  }
+}
+
+function setSession(next: PairedSession | null): void {
+  if (next) {
+    appState = { _tag: "paired", session: next };
+  } else if (appState._tag === "paired") {
+    appState = { _tag: "ready" };
+  }
+}
 
 const activePeers = new Map<string, PeerTransportInfo>();
 const timeline: TimelineItem[] = [];
@@ -158,8 +217,9 @@ function peerDetail(peer: PeerTransportInfo | undefined): string {
 }
 
 function currentTransportState(): TransportState | null {
-  if (!session) return null;
-  const peer = activePeers.get(session.peerNodeKey) || Array.from(activePeers.values())[0];
+  const sess = getSession();
+  if (!sess) return null;
+  const peer = activePeers.get(sess.peerNodeKey) || Array.from(activePeers.values())[0];
   return peer?.state || "derp";
 }
 
@@ -171,40 +231,56 @@ function updateDisconnectButton(state: string, label: string): void {
 }
 
 function renderTransport(): void {
-  if (fatalError) {
-    setPath("error", "Stopped", fatalError);
-    updateDisconnectButton("error", "Stopped");
-    ui.detailTransport.textContent = "Stopped after error";
-  } else if (!runtime || !listener) {
-    setPath("loading", "Connecting…", engineMode === "wasm" ? "Loading WASM" : "Starting relay");
-    updateDisconnectButton("connecting", "Connecting…");
-    ui.detailTransport.textContent = "Loading…";
-  } else if (connecting) {
-    const label = sessionEnded ? "Reconnecting…" : "Connecting…";
-    setPath("connecting", label, "Handshaking");
-    updateDisconnectButton("connecting", label);
-    ui.detailTransport.textContent = sessionEnded ? "Reconnecting…" : "Pairing…";
-  } else if (sessionEnded && !session) {
-    setPath("idle", "Disconnected", "");
-    updateDisconnectButton("idle", "Disconnected");
-    ui.detailTransport.textContent = "Disconnected";
-  } else if (!session) {
-    setPath("idle", "Ready", "Not paired");
-    updateDisconnectButton("idle", "");
-    ui.detailTransport.textContent = webRTCEnabled ? "WebRTC (STUN, DERP fallback)" : "DERP relay only";
-  } else {
-    const peer = activePeers.get(session.peerNodeKey) || Array.from(activePeers.values())[0];
-    const state = peer?.state || "derp";
-    const labels: Record<string, string> = {
-      direct: "Direct P2P",
-      connecting: "Reconnecting…",
-      "webrtc-relay": "TURN relay",
-      derp: "DERP relay",
-    };
-    const detail = peerDetail(peer);
-    setPath(state, labels[state] || "Paired", detail);
-    updateDisconnectButton(state, labels[state] || "Paired");
-    ui.detailTransport.textContent = `${labels[state] || state}${detail ? ` · ${detail}` : ""}`;
+  switch (appState._tag) {
+    case "fatal":
+      setPath("error", "Stopped", appState.message);
+      updateDisconnectButton("error", "Stopped");
+      ui.detailTransport.textContent = "Stopped after error";
+      return;
+    case "booting":
+      setPath("loading", "Connecting…", appState.mode === "wasm" ? "Loading WASM" : "Starting relay");
+      updateDisconnectButton("connecting", "Connecting…");
+      ui.detailTransport.textContent = "Loading…";
+      return;
+    case "connecting": {
+      const label = appState.priorEnded ? "Reconnecting…" : "Connecting…";
+      setPath("connecting", label, "Handshaking");
+      updateDisconnectButton("connecting", label);
+      ui.detailTransport.textContent = appState.priorEnded ? "Reconnecting…" : "Pairing…";
+      return;
+    }
+    case "disconnected":
+      setPath("idle", "Disconnected", "");
+      updateDisconnectButton("idle", "Disconnected");
+      ui.detailTransport.textContent = "Disconnected";
+      return;
+    case "ready":
+    case "closing":
+      if (!runtime || !listener) {
+        setPath("loading", "Connecting…", engineMode === "wasm" ? "Loading WASM" : "Starting relay");
+        updateDisconnectButton("connecting", "Connecting…");
+        ui.detailTransport.textContent = "Loading…";
+      } else {
+        setPath("idle", "Ready", "Not paired");
+        updateDisconnectButton("idle", "");
+        ui.detailTransport.textContent = webRTCEnabled ? "WebRTC (STUN, DERP fallback)" : "DERP relay only";
+      }
+      return;
+    case "paired": {
+      const peer = activePeers.get(appState.session.peerNodeKey) || Array.from(activePeers.values())[0];
+      const state = peer?.state || "derp";
+      const labels: Record<string, string> = {
+        direct: "Direct P2P",
+        connecting: "Reconnecting…",
+        "webrtc-relay": "TURN relay",
+        derp: "DERP relay",
+      };
+      const detail = peerDetail(peer);
+      setPath(state, labels[state] || "Paired", detail);
+      updateDisconnectButton(state, labels[state] || "Paired");
+      ui.detailTransport.textContent = `${labels[state] || state}${detail ? ` · ${detail}` : ""}`;
+      return;
+    }
   }
 }
 
@@ -241,7 +317,7 @@ function syncViewportHeight(): void {
 }
 
 function canQueueOffline(): boolean {
-  return Boolean(!session && sessionEnded && lastPeerAddress);
+  return Boolean(!getSession() && isSessionEnded() && lastPeerAddress);
 }
 
 function autoGrowComposer(): void {
@@ -251,15 +327,15 @@ function autoGrowComposer(): void {
     ui.msgInput.style.height = "auto";
     ui.msgInput.style.height = `${Math.max(34, Math.min(128, ui.msgInput.scrollHeight))}px`;
   }
-  ui.sendBtn.disabled = (!session && !canQueueOffline()) || !ui.msgInput.value.trim();
+  ui.sendBtn.disabled = (!getSession() && !canQueueOffline()) || !ui.msgInput.value.trim();
 }
 
 function updateEngineUI(): void {
   const isWasm = engineMode === "wasm";
   ui.engineJsBtn.setAttribute("aria-pressed", String(!isWasm));
   ui.engineWasmBtn.setAttribute("aria-pressed", String(isWasm));
-  ui.engineJsBtn.disabled = connecting || Boolean(session);
-  ui.engineWasmBtn.disabled = connecting || Boolean(session);
+  ui.engineJsBtn.disabled = isConnecting() || Boolean(getSession());
+  ui.engineWasmBtn.disabled = isConnecting() || Boolean(getSession());
   ui.engineDesc.textContent = isWasm
     ? "Full WireGuard + tailcat CLI interop (~6.1 MB WASM)"
     : "Pure JS · WebRTC + DERP relay (no WASM download)";
@@ -270,45 +346,48 @@ function updateEngineUI(): void {
 
 function updateConnectButton(): void {
   const hasValue = Boolean(ui.peerInput.value.trim());
-  if (connecting) {
+  if (isConnecting()) {
     ui.connectBtn.disabled = false;
     ui.connectBtn.textContent = "Cancel";
     ui.connectBtn.classList.remove("btn-primary");
   } else {
-    ui.connectBtn.disabled = Boolean(session || !hasValue);
+    ui.connectBtn.disabled = Boolean(getSession() || !hasValue);
     ui.connectBtn.textContent = "Connect";
     ui.connectBtn.classList.add("btn-primary");
   }
-  ui.peerInput.disabled = Boolean(connecting || session);
+  ui.peerInput.disabled = Boolean(isConnecting() || getSession());
 }
 
 function syncView(): void {
-  const paired = Boolean(session);
-  const showSession = paired || sessionEnded;
+  const sess = getSession();
+  const paired = Boolean(sess);
+  const ended = isSessionEnded();
+  const dialing = isConnecting();
+  const showSession = paired || ended;
   document.documentElement.classList.toggle("in-session", showSession);
   document.body.classList.toggle("in-session", showSession);
   ui.shell.classList.toggle("in-session", showSession);
   ui.pairView.hidden = showSession;
   ui.sessionView.hidden = !showSession;
-  const canQueue = !paired && sessionEnded && Boolean(lastPeerAddress);
+  const canQueue = !paired && ended && Boolean(lastPeerAddress);
   ui.disconnectBtn.hidden = !paired;
   ui.chatComposer.hidden = !paired && !canQueue;
   ui.msgInput.placeholder = paired ? "Message" : "Message (queued)";
-  ui.disconnectedBar.hidden = !sessionEnded || paired;
-  ui.disconnectedText.textContent = disconnectedLabel;
-  ui.reconnectBtn.hidden = !sessionEnded || paired || !lastPeerAddress;
-  ui.reconnectBtn.disabled = connecting;
-  ui.reconnectBtn.classList.toggle("spinning", connecting);
+  ui.disconnectedBar.hidden = !ended || paired;
+  ui.disconnectedText.textContent = getDisconnectedLabel();
+  ui.reconnectBtn.hidden = !ended || paired || !lastPeerAddress;
+  ui.reconnectBtn.disabled = dialing;
+  ui.reconnectBtn.classList.toggle("spinning", dialing);
   const reconnectSpan = ui.reconnectBtn.querySelector("span");
   if (reconnectSpan) {
-    reconnectSpan.textContent = connecting ? "Reconnecting…" : "Reconnect now";
+    reconnectSpan.textContent = dialing ? "Reconnecting…" : "Reconnect now";
   }
-  ui.cancelReconnectBtn.hidden = !sessionEnded || paired || !autoReconnectFiber;
+  ui.cancelReconnectBtn.hidden = !ended || paired || !getRetryFiber();
   if (!paired) {
     ui.dropOverlay.hidden = true;
     dragDepth = 0;
   }
-  const peerKey = paired ? session!.peerNodeKey : lastPeerNodeKey;
+  const peerKey = sess ? sess.peerNodeKey : lastPeerNodeKey;
   if (ui.detailPeer) ui.detailPeer.textContent = peerKey ? formatPeerShort(peerKey) : "-";
   syncViewportHeight();
   autoGrowComposer();
@@ -320,13 +399,16 @@ function syncView(): void {
 }
 
 function cancelConnect(): void {
-  const ctrl = connectAbort;
-  connectAbort = null;
-  connecting = false;
+  if (appState._tag !== "connecting") return;
+  const { abort, priorEnded, retry } = appState;
+  appState = priorEnded
+    ? { _tag: "disconnected", reason: "Connection lost.", clean: true, retry: null }
+    : { _tag: "ready" };
+  if (retry) Effect.runFork(Fiber.interrupt(retry));
   updateConnectButton();
   updateEngineUI();
   renderTransport();
-  if (ctrl) ctrl.abort(new DOMException("Cancelled", "AbortError"));
+  abort.abort(new DOMException("Cancelled", "AbortError"));
 }
 
 /* ---------- Previews & timeline rendering ---------- */
@@ -337,7 +419,8 @@ function syncPreviewAction(item: TransferItem | null): void {
     ui.previewAction.hidden = true;
     return;
   }
-  const canSave = item.dir === "in" && item.state === "waiting" && Boolean(session && !session.closed);
+  const sess = getSession();
+  const canSave = item.dir === "in" && item.state === "waiting" && Boolean(sess && !sess.closed);
   const canDownload = Boolean(item.previewUrl);
   if (canSave) {
     ui.previewAction.hidden = false;
@@ -403,7 +486,7 @@ function renderThumbElement(item: TransferItem): HTMLElement {
     });
     el.append(img);
   } else {
-    el.innerHTML = pickFileIcon(item.type || item.file?.type, item.name);
+    el.innerHTML = pickFileIcon(item.type || (item.dir === "out" ? item.file?.type : undefined), item.name);
     const ext = fileExtension(item.name);
     if (ext) {
       const tag = document.createElement("span");
@@ -468,7 +551,7 @@ function refreshThumb(item: TransferItem): void {
 function ensureChatEmptyState(): void {
   const existing = ui.chatLog.querySelector(".chat-empty");
   if (timeline.length === 0) {
-    const text = session ? "Connected. Send a message or drop a file." : "No messages in this session.";
+    const text = getSession() ? "Connected. Send a message or drop a file." : "No messages in this session.";
     if (!existing) {
       const empty = document.createElement("div");
       empty.className = "chat-empty";
@@ -489,7 +572,7 @@ function updateTransferCounts(): void {
   });
   ui.clearTransfers.hidden = !clearable;
   const waitingIn = timeline.filter((t) => t.kind === "file" && t.dir === "in" && t.state === "waiting").length;
-  ui.saveAllBtn.hidden = waitingIn < 2 || !session;
+  ui.saveAllBtn.hidden = waitingIn < 2 || !getSession();
   if (waitingIn >= 2) {
     const span = ui.saveAllBtn.querySelector("span");
     if (span) span.textContent = `Save all (${waitingIn})`;
@@ -613,9 +696,10 @@ function addTextMessage(item: TextItem): void {
   retryBtn.className = "text-btn";
   retryBtn.textContent = "Retry";
   retryBtn.addEventListener("click", () => {
-    if (session && !session.closed) {
-      session.retryText(item);
-    } else if (lastPeerAddress && !connecting) {
+    const sess = getSession();
+    if (sess && !sess.closed) {
+      sess.retryText(item);
+    } else if (lastPeerAddress && !isConnecting()) {
       void connectToPeer(lastPeerAddress);
     }
   });
@@ -732,7 +816,7 @@ function addTransferRow(item: TransferItem): void {
   pauseBtn.textContent = "Pause";
   pauseBtn.hidden = true;
   pauseBtn.addEventListener("click", () => {
-    void session?.pauseTransfer(item);
+    void getSession()?.pauseTransfer(item);
   });
 
   const resumeBtn = document.createElement("button");
@@ -741,7 +825,7 @@ function addTransferRow(item: TransferItem): void {
   resumeBtn.textContent = "Resume";
   resumeBtn.hidden = true;
   resumeBtn.addEventListener("click", () => {
-    void session?.resumeTransfer(item);
+    void getSession()?.resumeTransfer(item);
   });
 
   const cancelBtn = document.createElement("button");
@@ -750,8 +834,9 @@ function addTransferRow(item: TransferItem): void {
   cancelBtn.textContent = "Cancel";
   cancelBtn.hidden = true;
   cancelBtn.addEventListener("click", () => {
-    if (session && !session.closed) {
-      void session.cancelTransfer(item);
+    const sess = getSession();
+    if (sess && !sess.closed) {
+      void sess.cancelTransfer(item);
     } else {
       cleanupItemStorage(item);
       item.state = "error";
@@ -801,7 +886,8 @@ function updateTransferItem(item: TransferItem): void {
   if (!refs) return;
   refs.root.dataset.state = item.state;
   if (refs.card) refs.card.dataset.state = item.state;
-  const connected = Boolean(session && !session.closed);
+  const sess = getSession();
+  const connected = Boolean(sess && !sess.closed);
   let statusText = transferStatusText(item);
   if (!connected && item.state === "waiting") {
     statusText = item.dir === "out" ? "Waiting for reconnect" : "Reconnect to save";
@@ -943,8 +1029,8 @@ function clearFinishedTransfers(): void {
     const t = timeline[i];
     const removable = t.kind === "text" || t.state === "done" || t.state === "error" || t.state === "rejected";
     if (removable) {
-      if (t.kind === "text" && session?.unackedTexts) {
-        session.unackedTexts.delete(t.msgId);
+      if (t.kind === "text" && getSession()?.unackedTexts) {
+        getSession()!.unackedTexts.delete(t.msgId);
       }
       if (t.kind === "file") {
         cleanupItemStorage(t);
@@ -960,56 +1046,48 @@ function clearFinishedTransfers(): void {
 
 /* ---------- Incoming accept / reject ---------- */
 
-async function acceptIncomingFile(item: TransferItem): Promise<"ok" | "aborted" | "skipped" | "error"> {
-  if (!session || item.state !== "waiting") return "skipped";
+async function acceptIncomingFile(item: IncomingTransfer): Promise<"ok" | "aborted" | "skipped" | "error"> {
+  const sess = getSession();
+  if (!sess || item.state !== "waiting") return "skipped";
   clearAlert();
   item.state = "choosing";
   updateTransferItem(item);
 
-  let writable: WritableLike | null = null;
-  let saveHandle: FileHandleLike | null = null;
-  let opfsName: string | null = null;
-  let opfsHandle: FileHandleLike | null = null;
-  let storage: "picker" | "opfs" | "memory" = "memory";
+  let target: StorageTarget = { _tag: "memory", chunks: [] };
 
   // Default to OPFS -> browser Downloads so files appear in Chrome's Downloads bubble on PC too.
   // Use showSaveFilePicker only when opted in or for very large files (> 2 GB).
   const usePicker = hasSavePicker && (savePickerEnabled || item.size > OPFS_PICKER_THRESHOLD_BYTES);
   if (usePicker && globalThis.showSaveFilePicker) {
     try {
-      saveHandle = await globalThis.showSaveFilePicker({ suggestedName: item.name });
-      writable = await saveHandle.createWritable();
-      storage = "picker";
+      const saveHandle = await globalThis.showSaveFilePicker({ suggestedName: item.name });
+      const writable = await saveHandle.createWritable();
+      target = { _tag: "picker", handle: saveHandle, writable };
     } catch (err) {
       if ((err as { name?: string })?.name === "AbortError") {
         item.state = "waiting";
         updateTransferItem(item);
         return "aborted";
       }
-      saveHandle = null;
-      writable = null;
+      target = { _tag: "memory", chunks: [] };
     }
   }
-  if (!writable && item.size > 0) {
+  if (target._tag === "memory" && item.size > 0) {
     const part = await opfsCreatePart(item.tid || makeTransferId());
     if (part) {
-      opfsName = part.name;
-      opfsHandle = part.handle;
-      writable = part.writable;
-      storage = "opfs";
+      target = { _tag: "opfs", name: part.name, handle: part.handle, writable: part.writable };
     }
   }
-  if (!session || session.closed || item.state !== "choosing") {
-    if (writable) await writable.abort().catch(() => {});
-    if (opfsName) void opfsRemovePart(opfsName);
+  const curSess = getSession();
+  if (!curSess || curSess.closed || item.state !== "choosing") {
+    if (target._tag === "opfs" || target._tag === "picker") {
+      if (target.writable) await target.writable.abort().catch(() => {});
+      if (target._tag === "opfs") void opfsRemovePart(target.name);
+    }
     return "aborted";
   }
 
-  item.storage = storage;
-  item.saveHandle = saveHandle;
-  item.opfsName = opfsName;
-  item.opfsHandle = opfsHandle;
-  item.writable = writable;
+  item.target = target;
   item.writeAborted = false;
   item.writeChain = Promise.resolve();
   item.flushPromise = null;
@@ -1024,28 +1102,28 @@ async function acceptIncomingFile(item: TransferItem): Promise<"ok" | "aborted" 
   item.autoResume = true;
   item.pauseReason = "";
   item.lastProgAt = 0;
-  item.chunks = [];
   item.startedAt = performance.now();
   item.meter = new RateMeter();
   item.state = "receiving";
   updateTransferItem(item);
 
   try {
-    await session.sendFrame(F_ACCEPT, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, offset: 0 })));
+    await sess.sendFrame(F_ACCEPT, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, offset: 0 })));
     if (item.size === 0) {
       item.state = "finishing";
-      await session.finishIncomingFile(item);
+      await sess.finishIncomingFile(item);
     }
     return "ok";
   } catch (err) {
-    await session.failIncomingFile(item, err instanceof Error ? err.message : String(err));
+    await sess.failIncomingFile(item, err instanceof Error ? err.message : String(err));
     return "error";
   }
 }
 
-async function rejectIncomingFile(item: TransferItem): Promise<void> {
-  if (!session || item.state !== "waiting") return;
-  session.incoming.delete(item.fileId);
+async function rejectIncomingFile(item: IncomingTransfer): Promise<void> {
+  const sess = getSession();
+  if (!sess || item.state !== "waiting") return;
+  sess.incoming.delete(item.fileId);
   revokeItemUrls(item);
   item.refs?.root?.remove();
   const idx = timeline.indexOf(item);
@@ -1053,22 +1131,23 @@ async function rejectIncomingFile(item: TransferItem): Promise<void> {
   syncTimelineGrouping();
   updateTransferCounts();
   try {
-    await session.sendFrame(F_REJECT, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid })));
+    await sess.sendFrame(F_REJECT, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid })));
   } catch {}
 }
 
 /* ---------- Session lifecycle & dialing ---------- */
 
 function stopAutoReconnect(): void {
-  if (!autoReconnectFiber) return;
-  const f = autoReconnectFiber;
-  autoReconnectFiber = null;
+  const f = getRetryFiber();
+  if (!f) return;
+  if (appState._tag === "disconnected" || appState._tag === "connecting") {
+    appState = { ...appState, retry: null };
+  }
   Effect.runFork(Fiber.interrupt(f));
 }
 
 function startAutoReconnect(immediate = false): void {
-  if (closing || !sessionEnded || session || !lastPeerAddress || lastDropWasClean) return;
-  if (autoReconnectFiber) return;
+  if (appState._tag !== "disconnected" || appState.clean || appState.retry || !lastPeerAddress) return;
   const isLeader = !listener?.nodeKey || !lastPeerNodeKey || listener.nodeKey < lastPeerNodeKey;
   const initialStagger = !immediate && !isLeader ? AUTO_RECONNECT_FOLLOWER_STAGGER_MS : 0;
 
@@ -1079,36 +1158,36 @@ function startAutoReconnect(immediate = false): void {
       if (baseDelay > 0) {
         let remainingMs = baseDelay;
         while (remainingMs > 0) {
-          if (closing || !sessionEnded || session || !lastPeerAddress || lastDropWasClean) return;
+          if (appState._tag !== "disconnected" || appState.clean || !lastPeerAddress) return;
           const secs = Math.max(1, Math.ceil(remainingMs / 1000));
-          disconnectedLabel = `Reconnecting in ${secs}s…`;
+          setDisconnectedLabel(`Reconnecting in ${secs}s…`);
           syncView();
           const step = Math.min(1000, remainingMs);
           yield* Effect.sleep(step);
           remainingMs -= step;
         }
       }
-      if (closing || !sessionEnded || session || !lastPeerAddress || lastDropWasClean) return;
+      if (appState._tag !== "disconnected" || appState.clean || !lastPeerAddress) return;
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        disconnectedLabel = "Offline · waiting to reconnect…";
+        setDisconnectedLabel("Offline · waiting to reconnect…");
         syncView();
         continue;
       }
-      if (!connecting) {
-        disconnectedLabel = "Reconnecting…";
+      if (!isConnecting()) {
+        setDisconnectedLabel("Reconnecting…");
         syncView();
         yield* Effect.promise(() => connectToPeer(lastPeerAddress, { silent: true }));
       }
-      if (session || !sessionEnded || closing || lastDropWasClean) return;
+      if (appState._tag !== "disconnected" || appState.clean) return;
     }
-    if (!session && sessionEnded && !lastDropWasClean) {
-      disconnectedLabel = "Connection lost.";
+    if (appState._tag === "disconnected" && !appState.clean) {
+      setDisconnectedLabel("Connection lost.");
     }
   }).pipe(
     Effect.ensuring(
       Effect.sync(() => {
-        if (fiber && autoReconnectFiber === fiber) {
-          autoReconnectFiber = null;
+        if (fiber && getRetryFiber() === fiber && (appState._tag === "disconnected" || appState._tag === "connecting")) {
+          appState = { ...appState, retry: null };
           syncView();
         }
       }),
@@ -1116,7 +1195,7 @@ function startAutoReconnect(immediate = false): void {
   );
 
   fiber = Effect.runFork(loop);
-  autoReconnectFiber = fiber;
+  appState = { ...appState, retry: fiber };
   syncView();
 }
 
@@ -1139,20 +1218,22 @@ const sessionHost = {
   currentTransportState,
   nextFileId: () => nextFileIdCounter++,
   nextMsgId: () => nextMsgIdCounter++,
-  isCurrentSession: (sess: PairedSession) => session === sess,
+  isCurrentSession: (sess: PairedSession) => getSession() === sess,
   onSessionDestroyed: (sess: PairedSession, endedText: string | null, cleanBye: boolean) => {
-    if (session === sess) {
-      session = null;
-      lastDropWasClean = cleanBye;
-      if (timeline.length > 0 && !closing) {
-        sessionEnded = true;
-        disconnectedLabel = endedText || "Connection lost.";
+    if (getSession() === sess) {
+      if (timeline.length > 0 && !isClosing()) {
+        appState = {
+          _tag: "disconnected",
+          reason: endedText || "Connection lost.",
+          clean: cleanBye,
+          retry: null,
+        };
         if (!cleanBye && lastPeerAddress) {
           startAutoReconnect();
         }
       } else {
-        sessionEnded = false;
         stopAutoReconnect();
+        appState = { _tag: "ready" };
       }
     }
   },
@@ -1182,19 +1263,19 @@ const sessionHost = {
 };
 
 function attachSession(conn: TransportConn, reader: StreamReader, { isReconnect = false } = {}): void {
-  if (session && !session.closed) {
+  const active = getSession();
+  if (active && !active.closed) {
     void conn.close().catch(() => {});
     return;
   }
   clearAlert();
   stopAutoReconnect();
-  lastDropWasClean = false;
   discardPendingReconnect();
+  const ended = isSessionEnded();
   const peerKey = conn.peerNodeKey || "";
   const matchesKnownPeer = Boolean(peerKey && (peerKey === lastPeerNodeKey || peerKey === lastPeerConnKey));
-  const samePeerReconnect = Boolean((isReconnect || sessionEnded) && matchesKnownPeer);
-  const wasEndedWithHistory = Boolean(sessionEnded && lastPeerNodeKey && timeline.length > 0 && !samePeerReconnect);
-  sessionEnded = false;
+  const samePeerReconnect = Boolean((isReconnect || ended) && matchesKnownPeer);
+  const wasEndedWithHistory = Boolean(ended && lastPeerNodeKey && timeline.length > 0 && !samePeerReconnect);
 
   let stagedSnap: PendingReconnectSnapshot | null = null;
   if (wasEndedWithHistory) {
@@ -1230,9 +1311,10 @@ function attachSession(conn: TransportConn, reader: StreamReader, { isReconnect 
   if (peerKey) lastPeerConnKey = peerKey;
   if (!lastPeerNodeKey && peerKey) lastPeerNodeKey = peerKey;
 
-  session = new PairedSession(conn, reader, sessionHost);
+  const nextSession = new PairedSession(conn, reader, sessionHost);
+  appState = { _tag: "paired", session: nextSession };
   if (stagedSnap) {
-    stagedSnap.session = session;
+    stagedSnap.session = nextSession;
     stagedSnap.timer = setTimeout(() => {
       if (pendingReconnect === stagedSnap) discardPendingReconnect();
     }, 5000);
@@ -1240,7 +1322,7 @@ function attachSession(conn: TransportConn, reader: StreamReader, { isReconnect 
   }
   syncView();
   autoGrowComposer();
-  void session.startReadLoop();
+  void nextSession.startReadLoop();
 }
 
 async function waitForResumeHello(conn: TransportConn, reader: StreamReader, timeoutMs = 3000): Promise<{
@@ -1302,7 +1384,7 @@ async function handleIncomingConnection(conn: TransportConn): Promise<void> {
 
   // If a session is currently active, only allow a new connection to take over when it
   // presents the matching per-session resume token from this device's Settings QR/link.
-  if (session && !session.closed) {
+  if (appState._tag === "paired" && !appState.session.closed) {
     if (!sessionResumeToken) {
       await conn.close().catch(() => {});
       return;
@@ -1312,19 +1394,17 @@ async function handleIncomingConnection(conn: TransportConn): Promise<void> {
       await conn.close().catch(() => {});
       return;
     }
-    const oldSession = session;
-    session = null;
+    const oldSession = appState.session;
+    appState = { _tag: "ready" };
     oldSession.destroy(null, null, "replaced", true);
-    sessionEnded = false;
-    stopAutoReconnect();
-    lastDropWasClean = false;
     if (hello.addr) lastPeerAddress = hello.addr;
     if (hello.nodeKey) lastPeerNodeKey = hello.nodeKey;
     if (conn.peerNodeKey) lastPeerConnKey = conn.peerNodeKey;
-    session = new PairedSession(conn, reader, sessionHost);
+    const nextSession = new PairedSession(conn, reader, sessionHost);
+    appState = { _tag: "paired", session: nextSession };
     syncView();
     autoGrowComposer();
-    void session.startReadLoop();
+    void nextSession.startReadLoop();
     return;
   }
 
@@ -1332,7 +1412,7 @@ async function handleIncomingConnection(conn: TransportConn): Promise<void> {
 }
 
 async function connectToPeer(rawValue?: string, { silent = false }: { silent?: boolean } = {}): Promise<void> {
-  if (connecting || session) return;
+  if (isConnecting() || getSession()) return;
   if (!silent) clearAlert();
   const parsed = parseInviteInput(rawValue ?? ui.peerInput.value);
   const address = parsed.address;
@@ -1348,8 +1428,9 @@ async function connectToPeer(rawValue?: string, { silent = false }: { silent?: b
   if (parsed.resumeToken) outgoingResumeToken = parsed.resumeToken;
   ui.peerInput.value = address;
   const controller = new AbortController();
-  connectAbort = controller;
-  connecting = true;
+  const priorEnded = isSessionEnded();
+  const retry = silent ? getRetryFiber() : null;
+  appState = { _tag: "connecting", abort: controller, priorEnded, silent, retry };
   syncView();
 
   let conn: TransportConn | null = null;
@@ -1375,9 +1456,8 @@ async function connectToPeer(rawValue?: string, { silent = false }: { silent?: b
     const reply = await reader.readExact(4);
     if (controller.signal.aborted) throw controller.signal.reason;
     if (!isMagic(reply)) throw new Error("Peer did not accept the paired session.");
-    const wasReconnect = Boolean(sessionEnded && lastPeerAddress && address === lastPeerAddress);
-    connecting = false;
-    connectAbort = null;
+    const wasReconnect = Boolean(priorEnded && lastPeerAddress && address === lastPeerAddress);
+    appState = { _tag: "ready" };
     attachSession(conn, reader, { isReconnect: wasReconnect });
     lastPeerAddress = address;
     syncView();
@@ -1387,9 +1467,10 @@ async function connectToPeer(rawValue?: string, { silent = false }: { silent?: b
       showAlert(err instanceof Error ? err.message : String(err));
     }
   } finally {
-    if (connectAbort === controller) {
-      connectAbort = null;
-      connecting = false;
+    if (appState._tag === "connecting" && appState.abort === controller) {
+      appState = appState.priorEnded
+        ? { _tag: "disconnected", reason: "Connection lost.", clean: false, retry: appState.retry }
+        : { _tag: "ready" };
       syncView();
     }
   }
@@ -1427,9 +1508,9 @@ function renderAddressDetails(desc: AddressDescription, map: DerpMap | null): vo
 }
 
 function handleRuntimeError(err: unknown, seq = bootSeq): void {
-  if (closing || seq !== bootSeq) return;
+  if (isClosing() || seq !== bootSeq) return;
   const msg = err instanceof Error ? err.message : String(err);
-  fatalError = msg;
+  appState = { _tag: "fatal", mode: engineMode, message: msg };
   runtime = null;
   showAlert(`Engine stopped: ${msg}`);
   ui.engineNotice.hidden = false;
@@ -1455,7 +1536,7 @@ function inviteLink(): string {
 function settingsInviteLink(): string {
   const base = inviteLink();
   if (!base) return "";
-  const canResume = Boolean((session || (sessionEnded && timeline.length > 0)) && sessionResumeToken);
+  const canResume = Boolean((getSession() || (isSessionEnded() && timeline.length > 0)) && sessionResumeToken);
   return canResume ? `${base}&r=${sessionResumeToken}` : base;
 }
 
@@ -1468,7 +1549,7 @@ function syncSettingsPair(): void {
   const code = engineMode === "js" ? runtime?.pairingCode || "" : "";
   ui.settingsCodeBlock.hidden = !code;
   if (code) ui.settingsPairingCode.textContent = code;
-  const inChat = Boolean(session || (sessionEnded && timeline.length > 0));
+  const inChat = Boolean(getSession() || (isSessionEnded() && timeline.length > 0));
   ui.settingsPairHint.textContent = inChat
     ? "Scan the QR or open the link to continue this chat on a new tab or device."
     : "Scan the QR or share this code to pair.";
@@ -1486,7 +1567,7 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
     runtime = null;
   }
   engineMode = mode;
-  fatalError = null;
+  if (appState._tag !== "connecting") appState = { _tag: "booting", mode };
   listener = null;
   activePeers.clear();
   updateEngineUI();
@@ -1566,6 +1647,7 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
     }
 
     listener = nextListener;
+    if (appState._tag === "booting") appState = { _tag: "ready" };
     ui.listenAddr.textContent = listener.address;
     ui.addressArea.hidden = false;
     if (mode === "js") {
@@ -1586,7 +1668,7 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
       })
       .catch(() => {});
 
-    if (pendingAutoConnect && !session && !connecting) {
+    if (pendingAutoConnect && !getSession() && !isConnecting()) {
       const addr = pendingAutoConnect;
       pendingAutoConnect = null;
       void connectToPeer(addr);
@@ -1712,8 +1794,9 @@ async function queueOfflineFile(file: File): Promise<void> {
 function submitChatMessage(): void {
   const text = ui.msgInput.value;
   if (!text.trim()) return;
-  if (session && !session.closed) {
-    void session.sendText(text);
+  const sess = getSession();
+  if (sess && !sess.closed) {
+    void sess.sendText(text);
   } else if (canQueueOffline()) {
     queueOfflineText(text);
   } else {
@@ -1789,11 +1872,12 @@ ui.peerInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !ui.connectBtn.disabled) ui.connectBtn.click();
 });
 ui.connectBtn.addEventListener("click", () => {
-  if (connecting) cancelConnect();
+  if (isConnecting()) cancelConnect();
   else void connectToPeer();
 });
 ui.disconnectBtn.addEventListener("click", () => {
-  if (session) void session.disconnect();
+  const sess = getSession();
+  if (sess) void sess.disconnect();
 });
 
 ui.chatComposer.addEventListener("submit", (e) => {
@@ -1824,8 +1908,9 @@ if (window.visualViewport) {
 ui.attachBtn.addEventListener("click", () => ui.fileInput.click());
 ui.fileInput.addEventListener("change", () => {
   if (ui.fileInput.files?.length) {
+    const sess = getSession();
     for (const file of ui.fileInput.files) {
-      if (session && !session.closed) void session.offerFile(file);
+      if (sess && !sess.closed) void sess.offerFile(file);
       else if (canQueueOffline()) void queueOfflineFile(file);
     }
   }
@@ -1833,26 +1918,23 @@ ui.fileInput.addEventListener("change", () => {
 });
 
 ui.reconnectBtn.addEventListener("click", () => {
-  if (lastPeerAddress && !connecting && !session) {
+  if (lastPeerAddress && !isConnecting() && !getSession()) {
     stopAutoReconnect();
-    lastDropWasClean = false;
-    disconnectedLabel = "Reconnecting…";
+    appState = { _tag: "disconnected", reason: "Reconnecting…", clean: false, retry: null };
     syncView();
     void connectToPeer(lastPeerAddress);
   }
 });
 ui.cancelReconnectBtn.addEventListener("click", () => {
   stopAutoReconnect();
-  if (connecting) cancelConnect();
-  lastDropWasClean = true; // Don't immediately restart on focus/online until user clicks Reconnect now.
-  disconnectedLabel = "Connection lost.";
+  if (isConnecting()) cancelConnect();
+  appState = { _tag: "disconnected", reason: "Connection lost.", clean: true, retry: null };
   syncView();
 });
 ui.newSessionBtn.addEventListener("click", () => {
   stopAutoReconnect();
-  lastDropWasClean = false;
-  if (connecting) cancelConnect();
-  sessionEnded = false;
+  if (isConnecting()) cancelConnect();
+  appState = { _tag: "ready" };
   lastPeerAddress = "";
   lastPeerNodeKey = "";
   lastPeerConnKey = "";
@@ -1862,16 +1944,16 @@ ui.newSessionBtn.addEventListener("click", () => {
 });
 
 function setDropDragging(active: boolean): void {
-  ui.dropOverlay.hidden = !(active && (session || canQueueOffline()));
+  ui.dropOverlay.hidden = !(active && (getSession() || canQueueOffline()));
 }
 window.addEventListener("dragenter", (e) => {
-  if ((!session && !canQueueOffline()) || !e.dataTransfer?.types?.includes("Files")) return;
+  if ((!getSession() && !canQueueOffline()) || !e.dataTransfer?.types?.includes("Files")) return;
   e.preventDefault();
   dragDepth += 1;
   setDropDragging(true);
 });
 window.addEventListener("dragover", (e) => {
-  if ((!session && !canQueueOffline()) || !e.dataTransfer?.types?.includes("Files")) return;
+  if ((!getSession() && !canQueueOffline()) || !e.dataTransfer?.types?.includes("Files")) return;
   e.preventDefault();
 });
 window.addEventListener("dragleave", () => {
@@ -1884,8 +1966,9 @@ ui.sessionView.addEventListener("drop", (e) => {
   dragDepth = 0;
   setDropDragging(false);
   if (e.dataTransfer?.files?.length) {
+    const sess = getSession();
     for (const file of e.dataTransfer.files) {
-      if (session && !session.closed) void session.offerFile(file);
+      if (sess && !sess.closed) void sess.offerFile(file);
       else if (canQueueOffline()) void queueOfflineFile(file);
     }
   }
@@ -1897,22 +1980,23 @@ window.addEventListener("drop", (e) => {
 });
 
 window.addEventListener("paste", (e) => {
-  if (!session && !canQueueOffline()) return;
+  if (!getSession() && !canQueueOffline()) return;
   const target = e.target as HTMLElement | null;
   if (target?.tagName === "INPUT" || (target?.tagName === "TEXTAREA" && target !== ui.msgInput)) return;
   const files = Array.from(e.clipboardData?.files || []);
   if (!files.length) return;
   e.preventDefault();
+  const sess = getSession();
   for (const file of files) {
-    if (session && !session.closed) void session.offerFile(file);
+    if (sess && !sess.closed) void sess.offerFile(file);
     else if (canQueueOffline()) void queueOfflineFile(file);
   }
 });
 
 ui.saveAllBtn.addEventListener("click", async () => {
-  if (!session) return;
+  if (!getSession()) return;
   const waiting = timeline.filter(
-    (t): t is TransferItem => t.kind === "file" && t.dir === "in" && t.state === "waiting",
+    (t): t is IncomingTransfer => t.kind === "file" && t.dir === "in" && t.state === "waiting",
   );
   for (const item of waiting) {
     const res = await acceptIncomingFile(item);
@@ -1970,7 +2054,8 @@ ui.settingsDialog.addEventListener("click", (e) => {
 ui.previewAction?.addEventListener("click", () => {
   const item = previewCurrentItem;
   if (!item) return;
-  if (item.dir === "in" && item.state === "waiting" && session && !session.closed) {
+  const sess = getSession();
+  if (item.dir === "in" && item.state === "waiting" && sess && !sess.closed) {
     void acceptIncomingFile(item);
   } else if (item.previewUrl) {
     const a = document.createElement("a");
@@ -1996,13 +2081,13 @@ ui.previewDialog.addEventListener("close", () => {
 ui.clearTransfers.addEventListener("click", clearFinishedTransfers);
 
 ui.engineJsBtn.addEventListener("click", () => {
-  if (!connecting && !session && engineMode !== "js") {
+  if (!isConnecting() && !getSession() && engineMode !== "js") {
     clearAlert();
     void boot("js");
   }
 });
 ui.engineWasmBtn.addEventListener("click", () => {
-  if (!connecting && !session && engineMode !== "wasm") {
+  if (!isConnecting() && !getSession() && engineMode !== "wasm") {
     clearAlert();
     void boot("wasm");
   }
@@ -2040,7 +2125,7 @@ const qrScanner = createQrScanner({
 });
 
 ui.scanBtn.addEventListener("click", () => {
-  if (connecting) cancelConnect();
+  if (isConnecting()) cancelConnect();
   void qrScanner.open();
 });
 ui.scanClose.addEventListener("click", () => ui.scanDialog.close());
@@ -2080,19 +2165,20 @@ function applyHashAddress(): { address: string; targetEngine: EngineMode } | nul
 
 window.addEventListener("hashchange", () => {
   const hash = applyHashAddress();
-  if (hash && !session && !connecting) {
+  if (hash && !getSession() && !isConnecting()) {
     void connectToPeer(hash.address);
   }
 });
 
 function nudgeAutoReconnect(): void {
-  if (closing) return;
+  if (isClosing()) return;
   if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-  if (session && !session.closed) {
-    session.probeNow();
+  const sess = getSession();
+  if (sess && !sess.closed) {
+    sess.probeNow();
     return;
   }
-  if (!sessionEnded || connecting || !lastPeerAddress || lastDropWasClean) return;
+  if (appState._tag !== "disconnected" || appState.clean || !lastPeerAddress) return;
   stopAutoReconnect();
   startAutoReconnect(true);
 }
@@ -2103,13 +2189,14 @@ document.addEventListener("visibilitychange", nudgeAutoReconnect);
 
 window.addEventListener("pagehide", (event) => {
   if (event?.persisted) return;
-  closing = true;
+  const prevSess = getSession();
   stopAutoReconnect();
+  appState = { _tag: "closing" };
   qrScanner.stop();
   for (const t of timeline) {
     if (t.kind === "file") cleanupItemStorage(t);
   }
-  if (session) session.destroy(null);
+  if (prevSess) prevSess.destroy(null);
   try {
     runtime?.close();
   } catch {}
@@ -2137,13 +2224,13 @@ window.__catdrop = {
     return listener;
   },
   get session() {
-    return session;
+    return getSession();
   },
   get paired() {
-    return Boolean(session);
+    return Boolean(getSession());
   },
   get sessionEnded() {
-    return sessionEnded;
+    return isSessionEnded();
   },
   get activePeers() {
     return activePeers;

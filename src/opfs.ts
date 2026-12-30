@@ -1,5 +1,5 @@
 import { Effect } from "effect";
-import { OpfsError, type FileHandleLike, type TransferItem, type WritableLike } from "./types";
+import { OpfsError, type FileHandleLike, type IncomingTransfer, type TransferItem, type WritableLike } from "./types";
 
 const opfsLockReleases = new Map<string, () => void>();
 
@@ -106,33 +106,40 @@ export const opfsSweepOrphansEffect: Effect.Effect<void> = Effect.promise(async 
 });
 
 export function cleanupItemStorage(item: TransferItem | null | undefined): void {
-  if (!item) return;
-  if (item.writable) {
-    const w = item.writable;
-    item.writable = null;
-    void w.abort().catch(() => {});
+  if (!item || item.dir !== "in") return;
+  if (item.target._tag === "opfs" || item.target._tag === "picker") {
+    if (item.target.writable) {
+      const w = item.target.writable;
+      item.target.writable = null;
+      void w.abort().catch(() => {});
+    }
+    if (item.target._tag === "opfs") {
+      const n = item.target.name;
+      item.target = { _tag: "none" };
+      void opfsRemovePart(n);
+    } else {
+      item.target = { _tag: "none" };
+    }
+  } else if (item.target._tag === "memory") {
+    item.target.chunks = [];
+    item.target = { _tag: "none" };
   }
-  if (item.opfsName) {
-    const n = item.opfsName;
-    item.opfsName = null;
-    item.opfsHandle = null;
-    void opfsRemovePart(n);
-  }
-  item.saveHandle = null;
   item.writeBatch = [];
   item.writeBatchLen = 0;
-  item.chunks = [];
 }
 
-export function truncateMemoryChunks(item: TransferItem, offset: number): void {
-  if (!item.chunks || !item.chunks.length) {
-    item.chunks = [];
+export function truncateMemoryChunks(item: IncomingTransfer, offset: number): void {
+  if (item.target._tag !== "memory") {
+    item.writtenBytes = 0;
+    return;
+  }
+  if (!item.target.chunks.length) {
     item.writtenBytes = 0;
     return;
   }
   let acc = 0;
   const kept: Uint8Array[] = [];
-  for (const c of item.chunks) {
+  for (const c of item.target.chunks) {
     if (acc >= offset) break;
     if (acc + c.length <= offset) {
       kept.push(c);
@@ -143,6 +150,6 @@ export function truncateMemoryChunks(item: TransferItem, offset: number): void {
       break;
     }
   }
-  item.chunks = kept;
+  item.target.chunks = kept;
   item.writtenBytes = acc;
 }

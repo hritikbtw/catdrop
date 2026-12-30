@@ -201,13 +201,17 @@ export interface RateMeterLike {
   sample(bytes: number): number;
 }
 
-export interface TransferItem {
+export type StorageTarget =
+  | { readonly _tag: "none" }
+  | { readonly _tag: "memory"; chunks: Uint8Array[] }
+  | { readonly _tag: "opfs"; name: string; readonly handle: FileHandleLike; writable: WritableLike | null }
+  | { readonly _tag: "picker"; readonly handle: FileHandleLike; writable: WritableLike | null };
+
+export interface TransferBase {
   kind: "file";
-  dir: ItemDirection;
   fileId: number;
   tid: string;
   gen: number;
-  file?: File;
   name: string;
   size: number;
   type: string;
@@ -217,22 +221,35 @@ export interface TransferItem {
   ts: number;
   state: TransferState;
   transferred: number;
-  ackBytes?: number;
-  writtenBytes?: number;
-  stagedBytes?: number;
-  sendOff?: number;
-  sendDone?: boolean;
   rate: number;
   elapsedMs: number;
   error: string | null;
   pauseReason: string;
   manualPause: boolean;
   autoResume: boolean;
-  storage?: "picker" | "opfs" | "memory" | null;
-  saveHandle?: FileHandleLike | null;
-  opfsName?: string | null;
-  opfsHandle?: FileHandleLike | null;
-  writable?: WritableLike | null;
+  meter?: RateMeterLike | null;
+  startedAt: number;
+  lastUi: number;
+  refs: TransferItemRefs | null;
+}
+
+export interface OutgoingTransfer extends TransferBase {
+  dir: "out";
+  file?: File;
+  ackBytes?: number;
+  sendOff?: number;
+  sendDone?: boolean;
+  prefetch?: Promise<ArrayBuffer> | null;
+  prefetchOff?: number;
+  slab?: Uint8Array | null;
+  slabOff?: number;
+}
+
+export interface IncomingTransfer extends TransferBase {
+  dir: "in";
+  target: StorageTarget;
+  writtenBytes?: number;
+  stagedBytes?: number;
   writeAborted?: boolean;
   writeChain?: Promise<void>;
   flushPromise?: Promise<void> | null;
@@ -241,15 +258,8 @@ export interface TransferItem {
   pendingWriteBytes?: number;
   writeError?: string | null;
   lastProgAt?: number;
-  chunks?: Uint8Array[];
-  prefetch?: Promise<ArrayBuffer> | null;
-  prefetchOff?: number;
-  slab?: Uint8Array | null;
-  slabOff?: number;
-  meter?: RateMeterLike | null;
-  startedAt: number;
-  lastUi: number;
-  refs: TransferItemRefs | null;
 }
+
+export type TransferItem = OutgoingTransfer | IncomingTransfer;
 
 export type TimelineItem = TextItem | TransferItem;

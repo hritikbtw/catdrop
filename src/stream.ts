@@ -64,6 +64,12 @@ export interface StreamConnOptions {
   onEnsureDerpLanes?: (() => void) | null;
 }
 
+export type TransportMode =
+  | { readonly _tag: "derp"; readonly peerGone: boolean }
+  | { readonly _tag: "dc-negotiating"; readonly peerGone: boolean }
+  | { readonly _tag: "dc-open"; readonly restarting: boolean; readonly peerGone: boolean }
+  | { readonly _tag: "dc-fallback"; readonly retries: number; readonly sentAt: number; readonly peerGone: boolean };
+
 // Unified reliable byte stream over either WebRTC DataChannel or DERP relay,
 // with receiver-driven credit flow control so senders pause until accepted.
 export class StreamConn implements TransportConn {
@@ -82,14 +88,37 @@ export class StreamConn implements TransportConn {
 
   public dc: RTCDataChannel | null = null;
   public pc: RTCPeerConnection | null = null;
-  public usingDC = false;
-  public dcRestarting = false;
-  public dcLostPending = false;
-  private dcLostRetries = 0;
-  private dcLostSentAt = 0;
+  public mode: TransportMode = { _tag: "derp", peerGone: false };
   public peerGoneTimer: ReturnType<typeof setTimeout> | null = null;
-  public peerDerpGone = false;
   public peerClosedBye = false;
+
+  get usingDC(): boolean {
+    return this.mode._tag === "dc-open";
+  }
+
+  get dcRestarting(): boolean {
+    return this.mode._tag === "dc-open" && this.mode.restarting;
+  }
+
+  get dcLostPending(): boolean {
+    return this.mode._tag === "dc-fallback";
+  }
+
+  get peerDerpGone(): boolean {
+    return this.mode.peerGone;
+  }
+
+  setDcRestarting(restarting: boolean): void {
+    if (this.mode._tag === "dc-open" && this.mode.restarting !== restarting) {
+      this.mode = { ...this.mode, restarting };
+    }
+  }
+
+  markPeerDerpGone(): void {
+    if (!this.mode.peerGone) {
+      this.mode = { ...this.mode, peerGone: true };
+    }
+  }
 
   private recvQueue: Uint8Array[] = [];
   private recvWaiters: Array<Waiter<Uint8Array | null>> = [];
@@ -132,9 +161,8 @@ export class StreamConn implements TransportConn {
   fallbackToDerp(notifyRemote = true): void {
     if (this.closed) return;
     if (!this.usingDC && !this.pc && !this.dc) return;
-    const wasUsingDC = this.usingDC;
-    this.usingDC = false;
-    this.dcRestarting = false;
+    const wasUsingDC = this.mode._tag === "dc-open";
+    const peerWasGone = this.mode.peerGone;
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -158,32 +186,35 @@ export class StreamConn implements TransportConn {
       }
     } catch {}
     if (notifyRemote && wasUsingDC && !this.remoteFin) {
-      this.dcLostPending = true;
-      this.dcLostRetries = 0;
-      this.dcLostSentAt = performance.now();
+      this.mode = { _tag: "dc-fallback", retries: 0, sentAt: performance.now(), peerGone: peerWasGone };
       try {
         this.sendCtrlRemote({ type: "dc-lost" });
       } catch {}
       this.ensureDerpRetryTimer();
-    } else if (!notifyRemote) {
-      this.dcLostPending = false;
-      try {
-        this.sendCtrlRemote({ type: "dc-lost-ack" });
-      } catch {}
+    } else {
+      this.mode = { _tag: "derp", peerGone: peerWasGone };
+      if (!notifyRemote) {
+        try {
+          this.sendCtrlRemote({ type: "dc-lost-ack" });
+        } catch {}
+      }
     }
     if (wasUsingDC) {
       this.onFallbackDerp?.();
-      if (this.peerDerpGone) this.onPeerDerpGoneFallback?.();
+      if (peerWasGone) this.onPeerDerpGoneFallback?.();
     }
   }
 
   attachDataChannel(dc: RTCDataChannel, onOpen?: () => void): void {
     this.dc = dc;
+    if (this.mode._tag !== "dc-open") {
+      this.mode = { _tag: "dc-negotiating", peerGone: this.mode.peerGone };
+    }
     dc.binaryType = "arraybuffer";
     dc.bufferedAmountLowThreshold = DC_BUFFERED_LOW;
     dc.onopen = () => {
       if (this.closed) return;
-      this.usingDC = true;
+      this.mode = { _tag: "dc-open", restarting: false, peerGone: this.mode.peerGone };
       onOpen?.();
     };
     dc.onmessage = (event) => {
@@ -276,14 +307,13 @@ export class StreamConn implements TransportConn {
         return;
       }
       const now = performance.now();
-      if (this.dcLostPending) {
-        const wait = Math.min(DERP_RETRY_MAX_MS, DERP_RETRY_MS * Math.pow(1.4, this.dcLostRetries));
-        if (now - this.dcLostSentAt >= wait) {
-          if (this.dcLostRetries >= DERP_MAX_RETRIES) {
-            this.dcLostPending = false;
+      if (this.mode._tag === "dc-fallback") {
+        const wait = Math.min(DERP_RETRY_MAX_MS, DERP_RETRY_MS * Math.pow(1.4, this.mode.retries));
+        if (now - this.mode.sentAt >= wait) {
+          if (this.mode.retries >= DERP_MAX_RETRIES) {
+            this.mode = { _tag: "derp", peerGone: this.mode.peerGone };
           } else {
-            this.dcLostRetries += 1;
-            this.dcLostSentAt = now;
+            this.mode = { ...this.mode, retries: this.mode.retries + 1, sentAt: now };
             try {
               this.sendCtrlRemote({ type: "dc-lost" });
             } catch {}
@@ -310,8 +340,8 @@ export class StreamConn implements TransportConn {
   kickDerpRetries(): void {
     if (this.closed) return;
     const now = performance.now();
-    if (this.dcLostPending) {
-      this.dcLostSentAt = now;
+    if (this.mode._tag === "dc-fallback") {
+      this.mode = { ...this.mode, sentAt: now };
       try {
         this.sendCtrlRemote({ type: "dc-lost" });
       } catch {}
@@ -406,7 +436,9 @@ export class StreamConn implements TransportConn {
     } else if (msg.type === "dc-lost") {
       this.fallbackToDerp(false);
     } else if (msg.type === "dc-lost-ack") {
-      this.dcLostPending = false;
+      if (this.mode._tag === "dc-fallback") {
+        this.mode = { _tag: "derp", peerGone: this.mode.peerGone };
+      }
     } else if (msg.type === "close") {
       if (msg.reason === "bye") this.peerClosedBye = true;
       this.remoteFin = true;
@@ -419,14 +451,16 @@ export class StreamConn implements TransportConn {
 
   dcHealthy(): boolean {
     return Boolean(
-      this.usingDC &&
+      this.mode._tag === "dc-open" &&
         this.dc?.readyState === "open" &&
         (!this.pc?.connectionState || this.pc.connectionState === "connected"),
     );
   }
 
   clearPeerGoneTimer(): void {
-    this.peerDerpGone = false;
+    if (this.mode.peerGone) {
+      this.mode = { ...this.mode, peerGone: false };
+    }
     if (this.peerGoneTimer) {
       clearTimeout(this.peerGoneTimer);
       this.peerGoneTimer = null;

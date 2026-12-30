@@ -248,7 +248,7 @@ export function transferStatusText(item: TransferItem): string {
       case "choosing":
         return "Choose save location…";
       case "receiving":
-        return `${pct}% · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)} · ${fmtRate(item.rate)}${eta ? ` · ${eta}` : ""}${item.storage === "memory" ? " · memory" : ""}`;
+        return `${pct}% · ${fmtBytes(item.transferred)} / ${fmtBytes(item.size)} · ${fmtRate(item.rate)}${eta ? ` · ${eta}` : ""}${item.target._tag === "memory" ? " · memory" : ""}`;
       case "finishing":
         return `Finishing… · ${fmtBytes(item.size)}`;
       case "paused":
