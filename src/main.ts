@@ -28,6 +28,13 @@ import {
 import { createQrScanner, renderQrSvg } from "./qr";
 import { PairedSession } from "./session";
 import {
+  clearPersistedSession,
+  loadPersistedSession,
+  restoreTextItems,
+  savePersistedSession,
+} from "./session-store";
+import { chooseSaveStrategy } from "./storage-policy";
+import {
   appendLinkifiedText,
   generateThumbnail,
   getUiRefs,
@@ -119,7 +126,6 @@ let previewCurrentItem: TransferItem | null = null;
 let engineMode: EngineMode = "js";
 let bootSeq = 0;
 
-const OPFS_PICKER_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024;
 const hasSavePicker = typeof globalThis.showSaveFilePicker === "function";
 ui.savePickerRow.hidden = !hasSavePicker;
 let savePickerEnabled = false;
@@ -724,6 +730,7 @@ function addTextMessage(item: TextItem): void {
   row.append(wrap, queuedRow, errRow);
   item.refs = { root: row, bubble, time, statusIcon, queuedRow, errRow, errLabel, retryBtn };
   appendTimelineRow(item, row, stick);
+  persistSessionNow();
 }
 
 function updateTextMessage(item: TextItem): void {
@@ -1025,8 +1032,20 @@ function restorePendingReconnect(sess: PairedSession): void {
   }
 }
 
+function persistSessionNow(): void {
+  if (!lastPeerAddress || !sessionResumeToken || !timeline.some((t) => t.kind === "text")) return;
+  savePersistedSession({
+    peerAddress: lastPeerAddress,
+    peerNodeKey: lastPeerNodeKey,
+    resumeToken: sessionResumeToken,
+    draft: ui.msgInput.value,
+    timeline,
+  });
+}
+
 function resetTimeline(): void {
   discardPendingReconnect();
+  clearPersistedSession();
   for (const t of timeline) {
     if (t.kind === "file") {
       cleanupItemStorage(t);
@@ -1058,6 +1077,11 @@ function clearFinishedTransfers(): void {
   }
   syncTimelineGrouping();
   updateTransferCounts();
+  if (!timeline.some((t) => t.kind === "text")) {
+    clearPersistedSession();
+  } else {
+    persistSessionNow();
+  }
 }
 
 /* ---------- Incoming accept / reject ---------- */
@@ -1073,8 +1097,13 @@ async function acceptIncomingFile(item: IncomingTransfer): Promise<"ok" | "abort
 
   // Default to OPFS -> browser Downloads so files appear in Chrome's Downloads bubble on PC too.
   // Use showSaveFilePicker only when opted in or for very large files (> 2 GB).
-  const usePicker = hasSavePicker && (savePickerEnabled || item.size > OPFS_PICKER_THRESHOLD_BYTES);
-  if (usePicker && globalThis.showSaveFilePicker) {
+  const strategy = chooseSaveStrategy({
+    size: item.size,
+    hasSavePicker,
+    savePickerEnabled,
+    hasOpfs: Boolean(navigator.storage?.getDirectory),
+  });
+  if (strategy === "picker" && globalThis.showSaveFilePicker) {
     try {
       const saveHandle = await globalThis.showSaveFilePicker({ suggestedName: item.name });
       const writable = await saveHandle.createWritable();
@@ -1227,6 +1256,7 @@ const sessionHost = {
   },
   setLastPeerAddress: (addr: string) => {
     lastPeerAddress = addr;
+    persistSessionNow();
   },
   setLastPeerNodeKey: (key: string) => {
     lastPeerNodeKey = key;
@@ -1237,6 +1267,9 @@ const sessionHost = {
   isCurrentSession: (sess: PairedSession) => getSession() === sess,
   onSessionDestroyed: (sess: PairedSession, endedText: string | null, cleanBye: boolean) => {
     if (getSession() === sess) {
+      if (cleanBye) {
+        clearPersistedSession();
+      }
       if (timeline.length > 0 && !isClosing()) {
         appState = {
           _tag: "disconnected",
@@ -1245,6 +1278,7 @@ const sessionHost = {
           retry: null,
         };
         if (!cleanBye && lastPeerAddress) {
+          persistSessionNow();
           startAutoReconnect();
         }
       } else {
@@ -2140,6 +2174,9 @@ document.addEventListener("visibilitychange", nudgeAutoReconnect);
 window.addEventListener("pagehide", (event) => {
   if (event?.persisted) return;
   const prevSess = getSession();
+  if (prevSess && !prevSess.closed && lastPeerAddress && sessionResumeToken) {
+    persistSessionNow();
+  }
   stopAutoReconnect();
   appState = { _tag: "closing" };
   qrScanner.stop();
@@ -2154,7 +2191,30 @@ window.addEventListener("pagehide", (event) => {
 
 Effect.runFork(opfsSweepOrphansEffect);
 const initialHash = applyHashAddress();
-if (initialHash) pendingAutoConnect = initialHash.address;
+if (initialHash) {
+  pendingAutoConnect = initialHash.address;
+} else {
+  const saved = loadPersistedSession();
+  if (saved && saved.messages.length > 0) {
+    lastPeerAddress = saved.peerAddress;
+    lastPeerNodeKey = saved.peerNodeKey;
+    sessionResumeToken = saved.resumeToken;
+    ui.msgInput.value = saved.draft;
+    const restored = restoreTextItems(saved.messages);
+    let maxMsgId = 0;
+    for (const msg of restored) {
+      if (msg.msgId > maxMsgId) maxMsgId = msg.msgId;
+      addTextMessage(msg);
+    }
+    nextMsgIdCounter = Math.max(nextMsgIdCounter, maxMsgId + 1);
+    appState = {
+      _tag: "disconnected",
+      reason: "Tab restored — reconnect to rejoin peer.",
+      clean: false,
+      retry: null,
+    };
+  }
+}
 syncView();
 void boot(initialHash?.targetEngine || "js");
 

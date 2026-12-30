@@ -72,10 +72,11 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.cloudflare.com:3478" },
 ];
 
+type TxLaneState = "idle" | "starting" | "negotiating" | "active";
+
 interface TxLanes {
   clients: DerpClient[];
-  acked: boolean;
-  starting: boolean;
+  state: TxLaneState;
   gcm: boolean;
   rr: number;
 }
@@ -233,13 +234,13 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
   }
 
   function makeTxLanes(): TxLanes {
-    return { clients: [], acked: false, starting: false, gcm: false, rr: 0 };
+    return { clients: [], state: "idle", gcm: false, rr: 0 };
   }
 
   function closeTxLanes(txLanes: TxLanes | null | undefined): void {
     if (!txLanes) return;
-    txLanes.acked = false;
-    txLanes.starting = false;
+    txLanes.state = "idle";
+    txLanes.gcm = false;
     for (const c of txLanes.clients) {
       try {
         c.close();
@@ -249,7 +250,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
   }
 
   function getTxWindow(txLanes: TxLanes | null | undefined): number {
-    if (!txLanes?.acked) return DERP_WINDOW;
+    if (txLanes?.state !== "active") return DERP_WINDOW;
     let readyCount = 1; // primary socket
     for (const c of txLanes.clients) {
       if (c.ready && !c.closed) readyCount += 1;
@@ -258,7 +259,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
   }
 
   function pickTxClient(primary: DerpClient | null | undefined, txLanes: TxLanes): DerpClient | null | undefined {
-    if (!txLanes?.acked || !txLanes.clients.length) return primary;
+    if (txLanes?.state !== "active" || !txLanes.clients.length) return primary;
     const pool: DerpClient[] = [];
     if (primary?.ready && !primary.closed) pool.push(primary);
     for (const c of txLanes.clients) {
@@ -282,7 +283,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
 
   function ensureTxLanes(session: SessionRecord, getUrl: () => string | null): void {
     const txLanes = session.txLanes;
-    if (!txLanes || txLanes.starting) return;
+    if (!txLanes || txLanes.state === "starting") return;
     // Prune dead lanes so a network switch doesn't permanently degrade throughput to 1 socket.
     for (let i = txLanes.clients.length - 1; i >= 0; i -= 1) {
       const c = txLanes.clients[i];
@@ -297,7 +298,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     if (closed || session.stream.closed || session.stream.usingDC) return;
     const url = getUrl();
     if (!url) return;
-    txLanes.starting = true;
+    txLanes.state = "starting";
 
     const laneEffects = Array.from({ length: DERP_TX_LANES }, () =>
       Effect.gen(function* () {
@@ -321,9 +322,9 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     );
 
     void Effect.runPromise(startup).then(([gcmOk, results]) => {
-      txLanes.starting = false;
       const alive = results.filter((c): c is DerpClient => c !== null);
       if (closed || session.stream.closed || session.stream.usingDC) {
+        txLanes.state = "idle";
         for (const c of alive) {
           try {
             c.close();
@@ -331,9 +332,12 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         }
         return;
       }
-      if (!alive.length) return;
+      if (!alive.length) {
+        txLanes.state = "idle";
+        return;
+      }
       txLanes.clients.push(...alive);
-      txLanes.acked = false;
+      txLanes.state = "negotiating";
       txLanes.gcm = false;
       const keys = alive.map((c) => toHex(c.keyPair.publicKey));
       try {
@@ -528,7 +532,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     txLanes: TxLanes,
     fallbackDerp: DerpClient | null = null,
   ): void {
-    if (txLanes?.acked && txLanes?.gcm && cipher.gcmSendKey) {
+    if (txLanes?.state === "active" && txLanes?.gcm && cipher.gcmSendKey) {
       void cipher
         .sealGcm(plaintext)
         .then((sealed) => {
@@ -681,7 +685,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     }
     if (msg.type === "derp-lanes-ack") {
       session.txLanes.gcm = Boolean(msg.gcm && session.cipher.gcmSendKey);
-      session.txLanes.acked = true;
+      session.txLanes.state = "active";
       stream.wakeDerpWindowWaiters();
       return;
     }
@@ -1063,7 +1067,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       } catch {}
     } else if (msg.type === "derp-lanes-ack") {
       session.txLanes.gcm = Boolean(msg.gcm && session.cipher.gcmSendKey);
-      session.txLanes.acked = true;
+      session.txLanes.state = "active";
       session.stream.wakeDerpWindowWaiters();
     } else if (msg.type === "ice-restart-req") {
       triggerIceRestart(session);
