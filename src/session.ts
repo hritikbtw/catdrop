@@ -42,7 +42,7 @@ import {
   WRITE_BATCH_BYTES,
 } from "./protocol";
 import { isJsAddress } from "./crypto";
-import { FAST_HASH_MAX_BYTES, fileHash, HASH_TAG_RE } from "./sha256";
+import { FAST_HASH_MAX_BYTES, fileHash, HASH_TAG_RE, TreeHasher } from "./sha256";
 import { generateThumbnail, triggerDownload } from "./ui";
 import type {
   IncomingTransfer,
@@ -503,6 +503,7 @@ export class PairedSession {
     item.gen = (item.gen || 0) + 1;
     item.writeAborted = false;
     item.writeError = null;
+    item.hasher = null;
     item.writeBatch = [];
     item.writeBatchLen = 0;
     item.stagedBytes = offset;
@@ -679,6 +680,10 @@ export class PairedSession {
           const savedOff = item.sendOff || 0;
           const nextOff = savedOff + bytes.length;
           item.sendOff = nextOff;
+          if (!item.sha256 && item.hasher === undefined && savedOff === 0 && item.size > FAST_HASH_MAX_BYTES) {
+            item.hasher = new TreeHasher();
+          }
+          item.hasher?.update(bytes);
           if (item.slab && nextOff >= (item.slabOff || 0) + item.slab.length) {
             item.slab = null;
           }
@@ -698,6 +703,7 @@ export class PairedSession {
             await this.conn.write(frame);
           } catch (writeErr) {
             if ((item.gen || 0) === gen) item.sendOff = savedOff;
+            item.hasher = null;
             throw writeErr;
           }
 
@@ -711,8 +717,12 @@ export class PairedSession {
           }
           if (nextOff >= item.size) {
             item.sendDone = true;
-            if (!item.sha256 && !item.hashPromise && item.file) {
-              item.hashPromise = fileHash(item.file).catch(() => null);
+            if (!item.sha256 && !item.hashPromise) {
+              item.hashPromise = item.hasher
+                ? item.hasher.digest().catch(() => null)
+                : item.file
+                  ? fileHash(item.file).catch(() => null)
+                  : null;
             }
           }
         } catch (err) {
@@ -1003,6 +1013,7 @@ export class PairedSession {
       item.meter = new RateMeter();
       item.meter.sample(offset);
       item.sendOff = offset;
+      if (offset > 0) item.hasher = null;
       item.transferred = offset;
       item.ackBytes = offset;
       item.sendDone = false;
@@ -1073,6 +1084,7 @@ export class PairedSession {
       item.meter = new RateMeter();
       item.meter.sample(offset);
       item.sendOff = offset;
+      if (offset > 0) item.hasher = null;
       item.transferred = offset;
       item.ackBytes = offset;
       item.sendDone = false;
@@ -1150,6 +1162,10 @@ export class PairedSession {
       }
       try {
         const n = payload.length;
+        if (item.hasher === undefined && (item.stagedBytes || 0) === 0 && item.size > FAST_HASH_MAX_BYTES) {
+          item.hasher = new TreeHasher();
+        }
+        item.hasher?.update(payload);
         if (item.target._tag === "opfs" || item.target._tag === "picker") {
           if ((item.pendingWriteBytes || 0) >= MAX_INCOMING_PENDING_WRITE) {
             await item.writeChain;
@@ -1358,6 +1374,16 @@ export class PairedSession {
       return;
     }
     let computedHash: string | null = null;
+    const resolveHash = (blob: Blob): Promise<string> => (item.hasher ? item.hasher.digest() : fileHash(blob));
+    const verifyHash = async (hash: string): Promise<boolean> => {
+      if (item.writeAborted || item.state !== "finishing") return false;
+      if (item.sha256 && hash !== item.sha256) {
+        await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
+        return false;
+      }
+      if (item.sha256) item.verified = true;
+      return true;
+    };
     try {
       const target = item.target;
       if (target._tag === "opfs" || target._tag === "picker") {
@@ -1375,29 +1401,22 @@ export class PairedSession {
           if (typeof target.handle.getFile === "function") {
             try {
               const savedFile = await target.handle.getFile();
-              computedHash = await fileHash(savedFile);
-              if (item.writeAborted || item.state !== "finishing") return;
-              if (item.sha256 && computedHash !== item.sha256) {
-                await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
-                return;
-              }
-              if (item.sha256 && computedHash === item.sha256) item.verified = true;
+              computedHash = await resolveHash(savedFile);
+              if (!(await verifyHash(computedHash))) return;
               if (isImageType(item.type, item.name)) {
                 item.previewUrl = URL.createObjectURL(savedFile);
                 this.host.refreshThumb(item);
               }
             } catch {}
+          } else if (item.hasher) {
+            computedHash = await item.hasher.digest();
+            if (!(await verifyHash(computedHash))) return;
           }
           item.target = { _tag: "none" };
         } else if (target.handle.getFile) {
           const file = await target.handle.getFile();
-          computedHash = await fileHash(file);
-          if (item.writeAborted || item.state !== "finishing") return;
-          if (item.sha256 && computedHash !== item.sha256) {
-            await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
-            return;
-          }
-          if (item.sha256 && computedHash === item.sha256) item.verified = true;
+          computedHash = await resolveHash(file);
+          if (!(await verifyHash(computedHash))) return;
           const isImg = isImageType(item.type, item.name);
           if (isImg) {
             item.previewUrl = URL.createObjectURL(file);
@@ -1417,13 +1436,8 @@ export class PairedSession {
         if (item.writeAborted || item.state !== "finishing") return;
         const blob = new Blob(target.chunks as Uint8Array<ArrayBuffer>[], { type: item.type });
         target.chunks = [];
-        computedHash = await fileHash(blob);
-        if (item.writeAborted || item.state !== "finishing") return;
-        if (item.sha256 && computedHash !== item.sha256) {
-          await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
-          return;
-        }
-        if (item.sha256 && computedHash === item.sha256) item.verified = true;
+        computedHash = await resolveHash(blob);
+        if (!(await verifyHash(computedHash))) return;
         if (isImageType(item.type, item.name)) {
           item.previewUrl = URL.createObjectURL(blob);
           this.host.refreshThumb(item);
