@@ -40,6 +40,22 @@ export const MAX_THUMB_LEN = 48_000;
 export const MAX_THUMB_SOURCE_BYTES = 25 * 1024 * 1024;
 export const MAX_SEEN_INCOMING_IDS = 2000;
 export const TID_RE = /^[0-9a-f]{8,32}$/i;
+export const TAIL_CHECK_BYTES = 64 * 1024;
+export const TAIL_HASH_RE = /^[0-9a-f]{64}$/;
+
+export async function hashTailBytes(data: Uint8Array<ArrayBuffer>): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  let out = "";
+  for (let i = 0; i < digest.length; i += 1) out += digest[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+export async function hashFileTail(blob: Blob, offset: number): Promise<string | null> {
+  if (offset <= 0 || offset > blob.size || !globalThis.crypto?.subtle?.digest) return null;
+  const start = Math.max(0, offset - TAIL_CHECK_BYTES);
+  const buf = new Uint8Array(await blob.slice(start, offset).arrayBuffer());
+  return hashTailBytes(buf);
+}
 
 export const encoder = new TextEncoder();
 export const decoder = new TextDecoder();

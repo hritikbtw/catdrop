@@ -1,5 +1,4 @@
 import { Data } from "effect";
-import type { TreeHasher } from "./sha256";
 
 /* ---------- Tagged Effect errors ---------- */
 
@@ -224,8 +223,6 @@ export interface TransferBase {
   transferred: number;
   rate: number;
   elapsedMs: number;
-  sha256?: string | null;
-  verified?: boolean;
   error: string | null;
   pauseReason: string;
   manualPause: boolean;
@@ -239,8 +236,6 @@ export interface TransferBase {
 export interface OutgoingTransfer extends TransferBase {
   dir: "out";
   file?: File;
-  hasher?: TreeHasher | null;
-  hashPromise?: Promise<string | null> | null;
   ackBytes?: number;
   sendOff?: number;
   sendDone?: boolean;
@@ -263,7 +258,7 @@ export interface IncomingTransfer extends TransferBase {
   pendingWriteBytes?: number;
   writeError?: string | null;
   lastProgAt?: number;
-  hasher?: TreeHasher | null;
+  tail?: Uint8Array;
 }
 
 export type TransferItem = OutgoingTransfer | IncomingTransfer;

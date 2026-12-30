@@ -21,6 +21,8 @@ import {
   F_REJECT,
   F_RESUME,
   F_TEXT,
+  hashFileTail,
+  hashTailBytes,
   HEARTBEAT_MS,
   HEARTBEAT_TIMEOUT_MS,
   isImageType,
@@ -37,12 +39,13 @@ import {
   READ_SLAB_BYTES,
   SMALL_FILE_PRIORITY_BYTES,
   StreamReader,
+  TAIL_CHECK_BYTES,
+  TAIL_HASH_RE,
   TID_RE,
   validateThumbDataUrl,
   WRITE_BATCH_BYTES,
 } from "./protocol";
 import { isJsAddress } from "./crypto";
-import { FAST_HASH_MAX_BYTES, fileHash, HASH_TAG_RE, TreeHasher } from "./sha256";
 import { generateThumbnail, triggerDownload } from "./ui";
 import type {
   IncomingTransfer,
@@ -65,6 +68,55 @@ function hasTargetBacking(item: IncomingTransfer): boolean {
   if (item.target._tag === "opfs" || item.target._tag === "picker") return true;
   if (item.target._tag === "memory") return item.target.chunks.length > 0;
   return false;
+}
+
+function appendTail(prev: Uint8Array | undefined, chunk: Uint8Array): Uint8Array {
+  if (chunk.length >= TAIL_CHECK_BYTES) {
+    return chunk.slice(chunk.length - TAIL_CHECK_BYTES);
+  }
+  const prevLen = prev?.length || 0;
+  const keep = Math.min(prevLen, TAIL_CHECK_BYTES - chunk.length);
+  const out = new Uint8Array(keep + chunk.length);
+  if (prev && keep > 0) out.set(prev.subarray(prevLen - keep), 0);
+  out.set(chunk, keep);
+  return out;
+}
+
+async function computeIncomingTailHash(item: IncomingTransfer, offset: number): Promise<string | null> {
+  if (offset <= 0 || !globalThis.crypto?.subtle?.digest) return null;
+  const want = Math.min(offset, TAIL_CHECK_BYTES);
+  try {
+    if (item.target._tag === "memory") {
+      const start = offset - want;
+      const slice = new Uint8Array(want);
+      let pos = 0;
+      let chunkStart = 0;
+      for (const c of item.target.chunks) {
+        const chunkEnd = chunkStart + c.byteLength;
+        if (chunkEnd > start && chunkStart < offset) {
+          const from = Math.max(0, start - chunkStart);
+          const to = Math.min(c.byteLength, offset - chunkStart);
+          slice.set(c.subarray(from, to), pos);
+          pos += to - from;
+        }
+        chunkStart = chunkEnd;
+        if (chunkStart >= offset) break;
+      }
+      return pos === want ? await hashTailBytes(slice) : null;
+    }
+    if (item.tail && item.tail.length === want) {
+      return await hashTailBytes(item.tail as Uint8Array<ArrayBuffer>);
+    }
+    if (
+      (item.target._tag === "opfs" || item.target._tag === "picker") &&
+      !item.target.writable &&
+      typeof item.target.handle.getFile === "function"
+    ) {
+      const f = await item.target.handle.getFile();
+      return await hashFileTail(f, offset);
+    }
+  } catch {}
+  return null;
 }
 
 interface PriorityEntry {
@@ -332,7 +384,6 @@ export class PairedSession {
             tid: item.tid,
           };
           if (item.thumb) meta.thumb = item.thumb;
-          if (item.sha256) meta.sha256 = item.sha256;
           void this.sendFrame(F_OFFER, item.fileId, encoder.encode(JSON.stringify(meta))).catch(() => {});
         } else if (item.state === "paused" && item.file) {
           this.outgoing.set(item.fileId, item);
@@ -389,6 +440,7 @@ export class PairedSession {
         if (!w || item.writeAborted) return;
         await w.write(chunk as Uint8Array<ArrayBuffer>);
         item.writtenBytes = (item.writtenBytes || 0) + batchLen;
+        item.tail = appendTail(item.tail, chunk);
       })
       .catch((err) => {
         if (!item.writeError) item.writeError = err instanceof Error ? err.message : String(err);
@@ -475,6 +527,8 @@ export class PairedSession {
       return;
     }
     const offset = item.writtenBytes || 0;
+    const tailHash = offset > 0 ? await computeIncomingTailHash(item, offset) : null;
+    if (this.closed || item.state !== "paused") return;
     try {
       if (item.target._tag === "opfs" || item.target._tag === "picker") {
         if (item.target.writable && !item.writeAborted) {
@@ -503,7 +557,6 @@ export class PairedSession {
     item.gen = (item.gen || 0) + 1;
     item.writeAborted = false;
     item.writeError = null;
-    item.hasher = null;
     item.writeBatch = [];
     item.writeBatchLen = 0;
     item.stagedBytes = offset;
@@ -518,7 +571,9 @@ export class PairedSession {
     this.incoming.set(item.fileId, item);
     this.host.updateTransferItem(item);
     try {
-      await this.sendFrame(F_RESUME, item.fileId, encoder.encode(JSON.stringify({ tid: item.tid, offset })));
+      const resumeMeta: Record<string, unknown> = { tid: item.tid, offset };
+      if (tailHash) resumeMeta.tailHash = tailHash;
+      await this.sendFrame(F_RESUME, item.fileId, encoder.encode(JSON.stringify(resumeMeta)));
     } catch {
       item.state = "paused";
       item.pauseReason = "Connection lost";
@@ -665,7 +720,7 @@ export class PairedSession {
         try {
           if (item.size === 0) {
             item.sendDone = true;
-            await this.conn.write(packFrame(F_DATA, item.fileId, new Uint8Array(0)));
+            await this.conn.write(packFrame(F_DATA, item.fileId, new Uint8Array(8)));
             continue;
           }
           const bytes = await this.readSlabChunk(item, chunkSize);
@@ -680,30 +735,29 @@ export class PairedSession {
           const savedOff = item.sendOff || 0;
           const nextOff = savedOff + bytes.length;
           item.sendOff = nextOff;
-          if (!item.sha256 && item.hasher === undefined && savedOff === 0 && item.size > FAST_HASH_MAX_BYTES) {
-            item.hasher = new TreeHasher();
-          }
-          item.hasher?.update(bytes);
           if (item.slab && nextOff >= (item.slabOff || 0) + item.slab.length) {
             item.slab = null;
           }
 
-          const frameLen = 9 + bytes.length;
+          const frameLen = 17 + bytes.length;
           if (this.sendBuf.length < frameLen) {
             this.sendBuf = new Uint8Array(frameLen);
             this.sendView = new DataView(this.sendBuf.buffer);
           }
+          const hi = Math.floor(savedOff / 0x1_0000_0000);
+          const lo = savedOff >>> 0;
           this.sendBuf[0] = F_DATA;
           this.sendView.setUint32(1, sendFileId >>> 0, false);
-          this.sendView.setUint32(5, bytes.length, false);
-          this.sendBuf.set(bytes, 9);
+          this.sendView.setUint32(5, 8 + bytes.length, false);
+          this.sendView.setUint32(9, hi, false);
+          this.sendView.setUint32(13, lo, false);
+          this.sendBuf.set(bytes, 17);
           const frame = this.sendBuf.subarray(0, frameLen);
 
           try {
             await this.conn.write(frame);
           } catch (writeErr) {
             if ((item.gen || 0) === gen) item.sendOff = savedOff;
-            item.hasher = null;
             throw writeErr;
           }
 
@@ -717,13 +771,6 @@ export class PairedSession {
           }
           if (nextOff >= item.size) {
             item.sendDone = true;
-            if (!item.sha256 && !item.hashPromise) {
-              item.hashPromise = item.hasher
-                ? item.hasher.digest().catch(() => null)
-                : item.file
-                  ? fileHash(item.file).catch(() => null)
-                  : null;
-            }
           }
         } catch (err) {
           if ((item.gen || 0) !== gen || item.state !== "sending") continue;
@@ -935,9 +982,6 @@ export class PairedSession {
           if (clash && clash !== existing) return;
           if (existing.fileId !== fileId) this.incoming.delete(existing.fileId);
           existing.fileId = fileId;
-          if (!existing.sha256 && typeof meta.sha256 === "string" && HASH_TAG_RE.test(meta.sha256)) {
-            existing.sha256 = meta.sha256;
-          }
           this.incoming.set(fileId, existing);
           this.host.updateTransferItem(existing);
         }
@@ -964,7 +1008,6 @@ export class PairedSession {
         stagedBytes: 0,
         rate: 0,
         elapsedMs: 0,
-        sha256: typeof meta.sha256 === "string" && HASH_TAG_RE.test(meta.sha256) ? meta.sha256 : null,
         error: null,
         pauseReason: "",
         manualPause: false,
@@ -1013,7 +1056,6 @@ export class PairedSession {
       item.meter = new RateMeter();
       item.meter.sample(offset);
       item.sendOff = offset;
-      if (offset > 0) item.hasher = null;
       item.transferred = offset;
       item.ackBytes = offset;
       item.sendDone = false;
@@ -1074,8 +1116,32 @@ export class PairedSession {
       if (item.state !== "paused" && item.state !== "waiting" && item.state !== "sending") return;
       if (item.fileId !== fileId) this.outgoing.delete(item.fileId);
       item.fileId = fileId;
-      item.gen = (item.gen || 0) + 1;
+      const resumeGen = (item.gen || 0) + 1;
+      item.gen = resumeGen;
       this.outgoing.set(fileId, item);
+      const tailHash = typeof info?.tailHash === "string" && TAIL_HASH_RE.test(info.tailHash) ? info.tailHash : null;
+      if (offset > 0 && tailHash) {
+        const expectedTail = await hashFileTail(item.file, offset).catch(() => null);
+        if (this.closed || (item.gen || 0) !== resumeGen) return;
+        if (expectedTail && expectedTail !== tailHash) {
+          item.gen = (item.gen || 0) + 1;
+          item.sendDone = true;
+          item.slab = null;
+          item.prefetch = null;
+          const idx = this.activeOutgoing.indexOf(item);
+          if (idx >= 0) this.activeOutgoing.splice(idx, 1);
+          item.state = "error";
+          item.error = "Resume mismatch — please resend";
+          this.host.updateTransferItem(item);
+          this.outgoing.delete(item.fileId);
+          void this.sendFrame(
+            F_CANCEL,
+            item.fileId,
+            encoder.encode(JSON.stringify({ tid: item.tid, error: item.error })),
+          ).catch(() => {});
+          return;
+        }
+      }
       item.state = "sending";
       item.manualPause = false;
       item.autoResume = true;
@@ -1084,7 +1150,6 @@ export class PairedSession {
       item.meter = new RateMeter();
       item.meter.sample(offset);
       item.sendOff = offset;
-      if (offset > 0) item.hasher = null;
       item.transferred = offset;
       item.ackBytes = offset;
       item.sendDone = false;
@@ -1161,11 +1226,19 @@ export class PairedSession {
         return;
       }
       try {
-        const n = payload.length;
-        if (item.hasher === undefined && (item.stagedBytes || 0) === 0 && item.size > FAST_HASH_MAX_BYTES) {
-          item.hasher = new TreeHasher();
+        if (payload.length < 8) {
+          await this.failIncomingFile(item, "Malformed data frame");
+          return;
         }
-        item.hasher?.update(payload);
+        const offView = new DataView(payload.buffer, payload.byteOffset, 8);
+        const chunkOff = offView.getUint32(0, false) * 0x1_0000_0000 + offView.getUint32(4, false);
+        const expectedOff = item.stagedBytes || 0;
+        if (chunkOff !== expectedOff) {
+          await this.failIncomingFile(item, `Offset mismatch (got ${chunkOff}, expected ${expectedOff})`);
+          return;
+        }
+        const chunk = payload.subarray(8);
+        const n = chunk.length;
         if (item.target._tag === "opfs" || item.target._tag === "picker") {
           if ((item.pendingWriteBytes || 0) >= MAX_INCOMING_PENDING_WRITE) {
             await item.writeChain;
@@ -1175,7 +1248,7 @@ export class PairedSession {
             }
             if (item.state !== "receiving" || !getTargetWritable(item)) return;
           }
-          const view = payload.buffer.byteLength > payload.byteLength * 2 ? payload.slice() : payload;
+          const view = chunk.buffer.byteLength > chunk.byteLength * 2 ? chunk.slice() : chunk;
           item.writeBatch = item.writeBatch || [];
           item.writeBatch.push(view);
           item.writeBatchLen = (item.writeBatchLen || 0) + n;
@@ -1184,7 +1257,7 @@ export class PairedSession {
             this.flushWriteBatch(item);
           }
         } else if (item.target._tag === "memory") {
-          item.target.chunks.push(payload.buffer.byteLength > payload.byteLength * 2 ? payload.slice() : payload);
+          item.target.chunks.push(chunk.buffer.byteLength > chunk.byteLength * 2 ? chunk.slice() : chunk);
           item.writtenBytes = (item.writtenBytes || 0) + n;
           item.stagedBytes = (item.stagedBytes || 0) + n;
         }
@@ -1218,29 +1291,6 @@ export class PairedSession {
       item.slab = null;
       item.prefetch = null;
       if (info?.ok && info.bytes === item.size) {
-        const peerHash = typeof info.sha256 === "string" && HASH_TAG_RE.test(info.sha256) ? info.sha256 : null;
-        if (peerHash) {
-          let expected = item.sha256 || null;
-          if (!expected && (item.hashPromise || item.file)) {
-            item.state = "finishing";
-            this.host.updateTransferItem(item);
-            try {
-              expected = item.hashPromise ? await item.hashPromise : await fileHash(item.file!);
-              item.sha256 = expected;
-            } catch {}
-            if (this.closed || item.state !== "finishing") return;
-          }
-          if (expected && expected !== peerHash) {
-            item.state = "error";
-            item.error = "Integrity check failed (SHA-256 mismatch)";
-            this.host.updateTransferItem(item);
-            this.outgoing.delete(item.fileId);
-            return;
-          }
-          if (expected && expected === peerHash) {
-            item.verified = true;
-          }
-        }
         item.state = "done";
         item.transferred = item.size;
         item.ackBytes = item.size;
@@ -1348,16 +1398,11 @@ export class PairedSession {
     this.outgoing.set(fileId, item);
     this.host.addTransferRow(item);
     try {
-      const [thumb, digest] = await Promise.all([
-        generateThumbnail(file),
-        file.size <= FAST_HASH_MAX_BYTES ? fileHash(file).catch(() => null) : Promise.resolve(null),
-      ]);
+      const thumb = await generateThumbnail(file);
       if (this.closed || item.state !== "waiting") return;
       item.thumb = thumb || null;
-      item.sha256 = digest;
       const meta: Record<string, unknown> = { name: item.name, size: item.size, type: item.type, ts, tid };
       if (thumb) meta.thumb = thumb;
-      if (digest) meta.sha256 = digest;
       await this.sendFrame(F_OFFER, fileId, encoder.encode(JSON.stringify(meta)));
     } catch (err) {
       if (this.closed || item.state !== "waiting") return;
@@ -1373,17 +1418,6 @@ export class PairedSession {
       await this.failIncomingFile(item, `Received ${item.stagedBytes || 0} of ${item.size} bytes`);
       return;
     }
-    let computedHash: string | null = null;
-    const resolveHash = (blob: Blob): Promise<string> => (item.hasher ? item.hasher.digest() : fileHash(blob));
-    const verifyHash = async (hash: string): Promise<boolean> => {
-      if (item.writeAborted || item.state !== "finishing") return false;
-      if (item.sha256 && hash !== item.sha256) {
-        await this.failIncomingFile(item, "Integrity check failed (SHA-256 mismatch)");
-        return false;
-      }
-      if (item.sha256) item.verified = true;
-      return true;
-    };
     try {
       const target = item.target;
       if (target._tag === "opfs" || target._tag === "picker") {
@@ -1401,22 +1435,15 @@ export class PairedSession {
           if (typeof target.handle.getFile === "function") {
             try {
               const savedFile = await target.handle.getFile();
-              computedHash = await resolveHash(savedFile);
-              if (!(await verifyHash(computedHash))) return;
               if (isImageType(item.type, item.name)) {
                 item.previewUrl = URL.createObjectURL(savedFile);
                 this.host.refreshThumb(item);
               }
             } catch {}
-          } else if (item.hasher) {
-            computedHash = await item.hasher.digest();
-            if (!(await verifyHash(computedHash))) return;
           }
           item.target = { _tag: "none" };
         } else if (target.handle.getFile) {
           const file = await target.handle.getFile();
-          computedHash = await resolveHash(file);
-          if (!(await verifyHash(computedHash))) return;
           const isImg = isImageType(item.type, item.name);
           if (isImg) {
             item.previewUrl = URL.createObjectURL(file);
@@ -1436,8 +1463,6 @@ export class PairedSession {
         if (item.writeAborted || item.state !== "finishing") return;
         const blob = new Blob(target.chunks as Uint8Array<ArrayBuffer>[], { type: item.type });
         target.chunks = [];
-        computedHash = await resolveHash(blob);
-        if (!(await verifyHash(computedHash))) return;
         if (isImageType(item.type, item.name)) {
           item.previewUrl = URL.createObjectURL(blob);
           this.host.refreshThumb(item);
@@ -1449,15 +1474,18 @@ export class PairedSession {
       await this.failIncomingFile(item, err instanceof Error ? err.message : String(err));
       return;
     }
+    item.tail = undefined;
     item.elapsedMs = performance.now() - item.startedAt;
     item.rate = item.meter ? item.meter.sample(item.transferred) : 0;
     item.state = "done";
     this.host.updateTransferItem(item);
     this.incoming.delete(item.fileId);
     try {
-      const doneMeta: Record<string, unknown> = { tid: item.tid, ok: true, bytes: item.transferred };
-      if (computedHash) doneMeta.sha256 = computedHash;
-      await this.sendFrame(F_DONE, item.fileId, encoder.encode(JSON.stringify(doneMeta)));
+      await this.sendFrame(
+        F_DONE,
+        item.fileId,
+        encoder.encode(JSON.stringify({ tid: item.tid, ok: true, bytes: item.transferred })),
+      );
     } catch {}
   }
 

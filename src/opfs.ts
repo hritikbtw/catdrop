@@ -126,6 +126,7 @@ export function cleanupItemStorage(item: TransferItem | null | undefined): void 
   }
   item.writeBatch = [];
   item.writeBatchLen = 0;
+  item.tail = undefined;
 }
 
 export function truncateMemoryChunks(item: IncomingTransfer, offset: number): void {
