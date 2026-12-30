@@ -1001,9 +1001,21 @@ body.in-session {
   border: 0;
   background: transparent;
   color: var(--text);
-  font: 14.5px/1.4 var(--sans);
+  font: 14.5px/20px var(--sans);
   resize: none;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
   outline: none;
+}
+
+.chat-input::-webkit-scrollbar {
+  width: 4px;
+}
+
+.chat-input::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 2px;
 }
 
 .chat-input::placeholder {
@@ -2182,7 +2194,9 @@ button.file-thumb:hover {
   }
 
   .chat-input {
+    height: 36px;
     min-height: 36px;
+    line-height: 22px;
   }
 
   .composer-attach-btn,

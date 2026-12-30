@@ -336,9 +336,12 @@ function canQueueOffline(): boolean {
 function autoGrowComposer(): void {
   if (!ui.msgInput.value) {
     ui.msgInput.style.height = "";
+    ui.msgInput.style.overflowY = "";
   } else {
     ui.msgInput.style.height = "auto";
-    ui.msgInput.style.height = `${Math.max(34, Math.min(128, ui.msgInput.scrollHeight))}px`;
+    const sh = ui.msgInput.scrollHeight;
+    ui.msgInput.style.height = `${Math.max(34, Math.min(128, sh))}px`;
+    ui.msgInput.style.overflowY = sh > 128 ? "auto" : "hidden";
   }
   ui.sendBtn.disabled = (!getSession() && !canQueueOffline()) || !ui.msgInput.value.trim();
 }
