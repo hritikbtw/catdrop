@@ -65,7 +65,7 @@ const PAKE_MAX_FAILURES = 3;
 const DERP_TX_LANES = 7;
 const WEBRTC_WAIT_MS = 6500;
 const ICE_RESTART_GRACE_MS = 8000;
-const PEER_GONE_GRACE_MS = 6_000;
+const PEER_GONE_GRACE_MS = 25_000;
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
 

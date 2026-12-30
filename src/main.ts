@@ -2044,13 +2044,19 @@ window.addEventListener("hashchange", () => {
 });
 
 function nudgeAutoReconnect(): void {
-  if (closing || !sessionEnded || session || connecting || !lastPeerAddress || lastDropWasClean) return;
+  if (closing) return;
   if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  if (session && !session.closed) {
+    session.probeNow();
+    return;
+  }
+  if (!sessionEnded || connecting || !lastPeerAddress || lastDropWasClean) return;
   stopAutoReconnect();
   startAutoReconnect(true);
 }
 
 window.addEventListener("online", nudgeAutoReconnect);
+window.addEventListener("focus", nudgeAutoReconnect);
 document.addEventListener("visibilitychange", nudgeAutoReconnect);
 
 window.addEventListener("pagehide", (event) => {

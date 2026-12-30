@@ -109,6 +109,7 @@ export class PairedSession {
   private sendBuf = new Uint8Array(9 + CHUNK_SIZE_FAST);
   private sendView = new DataView(this.sendBuf.buffer);
   private lastRecvAt = performance.now();
+  private lastTickAt = performance.now();
   private timersFiber: Fiber.Fiber<void, never> | null = null;
 
   constructor(conn: TransportConn, reader: StreamReader, host: SessionHost) {
@@ -128,8 +129,24 @@ export class PairedSession {
     };
   }
 
+  /** Called when this tab regains focus/visibility or network comes back: probe before judging dead. */
+  probeNow(): void {
+    if (this.closed) return;
+    const now = performance.now();
+    // Give the peer a fresh window after our own tab was frozen/backgrounded.
+    const minGraceRemaining = 10_000;
+    if (now - this.lastRecvAt > HEARTBEAT_TIMEOUT_MS - minGraceRemaining) {
+      this.lastRecvAt = now - (HEARTBEAT_TIMEOUT_MS - minGraceRemaining);
+    }
+    this.lastTickAt = now;
+    if (this.host.currentTransportState() !== "connecting") {
+      void this.sendFrame(F_PING, 0).catch(() => {});
+    }
+  }
+
   private startTimers(): void {
     this.lastRecvAt = performance.now();
+    this.lastTickAt = this.lastRecvAt;
     this.sendHello();
     this.flushPendingTexts();
     void this.flushPendingTransfers();
@@ -138,7 +155,10 @@ export class PairedSession {
       Effect.sleep(HEARTBEAT_MS).pipe(
         Effect.andThen(
           Effect.sync(() => {
-            if (!this.closed) void this.sendFrame(F_PING, 0).catch(() => {});
+            if (this.closed) return;
+            // Don't kick a recovering WebRTC DataChannel onto DERP just to send a ping.
+            if (this.host.currentTransportState() === "connecting") return;
+            void this.sendFrame(F_PING, 0).catch(() => {});
           }),
         ),
       ),
@@ -148,7 +168,16 @@ export class PairedSession {
       Effect.sleep(1000).pipe(
         Effect.andThen(
           Effect.sync(() => {
-            if (!this.closed && performance.now() - this.lastRecvAt >= HEARTBEAT_TIMEOUT_MS) {
+            if (this.closed) return;
+            const now = performance.now();
+            const tickGap = now - this.lastTickAt;
+            this.lastTickAt = now;
+            // Browser throttled or froze our own tab timers — probe first instead of killing a live session.
+            if (tickGap > 4000) {
+              this.probeNow();
+              return;
+            }
+            if (now - this.lastRecvAt >= HEARTBEAT_TIMEOUT_MS) {
               this.destroy(null, "Connection lost.");
             }
           }),

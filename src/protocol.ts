@@ -33,7 +33,7 @@ export const DIAL_TIMEOUT_MS = 90_000;
 export const MSG_RETRY_MS = 2500;
 export const MSG_MAX_RETRIES = 6;
 export const HEARTBEAT_MS = 3000;
-export const HEARTBEAT_TIMEOUT_MS = 15_000;
+export const HEARTBEAT_TIMEOUT_MS = 45_000;
 
 export const THUMB_DATA_URL_RE = /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/;
 export const MAX_THUMB_LEN = 48_000;
