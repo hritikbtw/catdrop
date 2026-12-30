@@ -76,7 +76,7 @@ export interface SessionHost {
   nextFileId(): number;
   nextMsgId(): number;
   isCurrentSession(sess: PairedSession): boolean;
-  onSessionDestroyed(sess: PairedSession, endedText: string | null): void;
+  onSessionDestroyed(sess: PairedSession, endedText: string | null, cleanBye: boolean): void;
   showAlert(msg: string): void;
   syncView(): void;
   addTextMessage(item: TextItem): void;
@@ -747,10 +747,10 @@ export class PairedSession {
     } finally {
       if (this.host.isCurrentSession(this)) {
         if (this.localBye) {
-          this.destroy(null, "Session ended.", "bye");
+          this.destroy(null, "Session ended.", "bye", true);
         } else {
           const cleanBye = intentionalBye || Boolean(this.conn.peerClosedBye);
-          this.destroy(null, cleanBye ? "Peer disconnected." : disconnectMsg);
+          this.destroy(null, cleanBye ? "Peer disconnected." : disconnectMsg, null, cleanBye);
         }
       }
     }
@@ -1363,10 +1363,15 @@ export class PairedSession {
       await this.sendFrame(F_BYE, 0);
       await this.conn.flushPendingDerp?.(350);
     } catch {}
-    this.destroy(null, "Session ended.", "bye");
+    this.destroy(null, "Session ended.", "bye", true);
   }
 
-  destroy(notice: string | null, endedText: string | null = null, closeReason: string | null = null): void {
+  destroy(
+    notice: string | null,
+    endedText: string | null = null,
+    closeReason: string | null = null,
+    cleanBye = false,
+  ): void {
     if (this.closed) return;
     this.closed = true;
     this.conn.onDerpReconnect = null;
@@ -1426,7 +1431,7 @@ export class PairedSession {
     this.outgoing.clear();
     this.incoming.clear();
     void this.conn.close(closeReason).catch(() => {});
-    this.host.onSessionDestroyed(this, endedText);
+    this.host.onSessionDestroyed(this, endedText, cleanBye);
     for (const item of this.host.timeline) {
       if (item.kind === "file" && item.state === "waiting") {
         this.host.updateTransferItem(item);

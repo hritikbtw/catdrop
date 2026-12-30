@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Fiber } from "effect";
 import { createJsEngine, isJsAddress, isPairingCode, normalizePairingCode } from "./js-engine";
 import { cleanupItemStorage, opfsCreatePart, opfsRemovePart, opfsSweepOrphansEffect } from "./opfs";
 import {
@@ -99,6 +99,13 @@ let nextFileIdCounter = 1 + (crypto.getRandomValues(new Uint32Array(1))[0] & 0x3
 let nextMsgIdCounter = 1;
 let dragDepth = 0;
 let pendingAutoConnect: string | null = null;
+
+const AUTO_RECONNECT_DELAYS_MS = [1000, 2000, 3000, 5000, 8000, 10_000, 10_000, 10_000];
+const AUTO_RECONNECT_FOLLOWER_STAGGER_MS = 2500;
+const AUTO_RECONNECT_DIAL_TIMEOUT_MS = 12_000;
+
+let autoReconnectFiber: Fiber.Fiber<void, never> | null = null;
+let lastDropWasClean = false;
 
 const activePeers = new Map<string, PeerTransportInfo>();
 const timeline: TimelineItem[] = [];
@@ -1030,6 +1037,49 @@ async function rejectIncomingFile(item: TransferItem): Promise<void> {
 
 /* ---------- Session lifecycle & dialing ---------- */
 
+function stopAutoReconnect(): void {
+  if (!autoReconnectFiber) return;
+  const f = autoReconnectFiber;
+  autoReconnectFiber = null;
+  Effect.runFork(Fiber.interrupt(f));
+}
+
+function startAutoReconnect(immediate = false): void {
+  if (closing || !sessionEnded || session || !lastPeerAddress || lastDropWasClean) return;
+  if (autoReconnectFiber) return;
+  const isLeader = !listener?.nodeKey || !lastPeerNodeKey || listener.nodeKey < lastPeerNodeKey;
+  const initialStagger = !immediate && !isLeader ? AUTO_RECONNECT_FOLLOWER_STAGGER_MS : 0;
+  disconnectedLabel = "Connection lost. Reconnecting…";
+  syncView();
+
+  let fiber: Fiber.Fiber<void, never> | null = null;
+  const loop = Effect.gen(function* () {
+    for (let i = 0; i < AUTO_RECONNECT_DELAYS_MS.length; i += 1) {
+      const baseDelay = i === 0 && immediate ? 0 : AUTO_RECONNECT_DELAYS_MS[i] + (i === 0 ? initialStagger : 0);
+      if (baseDelay > 0) yield* Effect.sleep(baseDelay);
+      if (closing || !sessionEnded || session || !lastPeerAddress || lastDropWasClean) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) continue;
+      if (!connecting) {
+        yield* Effect.promise(() => connectToPeer(lastPeerAddress, { silent: true }));
+      }
+      if (session || !sessionEnded || closing || lastDropWasClean) return;
+    }
+    if (!session && sessionEnded && !lastDropWasClean) {
+      disconnectedLabel = "Connection lost.";
+      syncView();
+    }
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        if (fiber && autoReconnectFiber === fiber) autoReconnectFiber = null;
+      }),
+    ),
+  );
+
+  fiber = Effect.runFork(loop);
+  autoReconnectFiber = fiber;
+}
+
 const sessionHost = {
   timeline,
   seenIncomingIds,
@@ -1045,14 +1095,19 @@ const sessionHost = {
   nextFileId: () => nextFileIdCounter++,
   nextMsgId: () => nextMsgIdCounter++,
   isCurrentSession: (sess: PairedSession) => session === sess,
-  onSessionDestroyed: (sess: PairedSession, endedText: string | null) => {
+  onSessionDestroyed: (sess: PairedSession, endedText: string | null, cleanBye: boolean) => {
     if (session === sess) {
       session = null;
+      lastDropWasClean = cleanBye;
       if (timeline.length > 0 && !closing) {
         sessionEnded = true;
         disconnectedLabel = endedText || "Connection lost.";
+        if (!cleanBye && lastPeerAddress) {
+          startAutoReconnect();
+        }
       } else {
         sessionEnded = false;
+        stopAutoReconnect();
       }
     }
   },
@@ -1080,6 +1135,8 @@ function attachSession(conn: TransportConn, reader: StreamReader, { isReconnect 
     return;
   }
   clearAlert();
+  stopAutoReconnect();
+  lastDropWasClean = false;
   discardPendingReconnect();
   const peerKey = conn.peerNodeKey || "";
   const matchesKnownPeer = Boolean(peerKey && (peerKey === lastPeerNodeKey || peerKey === lastPeerConnKey));
@@ -1155,17 +1212,17 @@ async function handleIncomingConnection(conn: TransportConn): Promise<void> {
   attachSession(conn, reader);
 }
 
-async function connectToPeer(rawValue?: string): Promise<void> {
+async function connectToPeer(rawValue?: string, { silent = false }: { silent?: boolean } = {}): Promise<void> {
   if (connecting || session) return;
-  clearAlert();
+  if (!silent) clearAlert();
   const address = normalizeAddress(rawValue ?? ui.peerInput.value);
   if (!address) {
-    showAlert("Enter a pairing code, address, or invite link first.");
+    if (!silent) showAlert("Enter a pairing code, address, or invite link first.");
     return;
   }
   const targetEngine = detectAddressEngine(address);
   if (!targetEngine) {
-    showAlert("That doesn't look like a valid pairing code or address.");
+    if (!silent) showAlert("That doesn't look like a valid pairing code or address.");
     return;
   }
   ui.peerInput.value = address;
@@ -1183,7 +1240,8 @@ async function connectToPeer(rawValue?: string): Promise<void> {
     if (!runtime) throw new Error("Transport engine failed to start.");
     await runtime.describeAddress(address);
 
-    const timer = setTimeout(() => controller.abort(new Error("Connection timed out")), DIAL_TIMEOUT_MS);
+    const timeoutMs = silent ? AUTO_RECONNECT_DIAL_TIMEOUT_MS : DIAL_TIMEOUT_MS;
+    const timer = setTimeout(() => controller.abort(new Error("Connection timed out")), timeoutMs);
     try {
       conn = await runtime.dial(address, DERP_MAP_URL, { port: 1, signal: controller.signal });
     } finally {
@@ -1204,7 +1262,7 @@ async function connectToPeer(rawValue?: string): Promise<void> {
     syncView();
   } catch (err) {
     if (conn) await conn.close().catch(() => {});
-    if ((err as { name?: string })?.name !== "AbortError") {
+    if (!silent && (err as { name?: string })?.name !== "AbortError") {
       showAlert(err instanceof Error ? err.message : String(err));
     }
   } finally {
@@ -1628,10 +1686,14 @@ ui.fileInput.addEventListener("change", () => {
 
 ui.reconnectBtn.addEventListener("click", () => {
   if (lastPeerAddress && !connecting && !session) {
+    stopAutoReconnect();
+    lastDropWasClean = false;
     void connectToPeer(lastPeerAddress);
   }
 });
 ui.newSessionBtn.addEventListener("click", () => {
+  stopAutoReconnect();
+  lastDropWasClean = false;
   if (connecting) cancelConnect();
   sessionEnded = false;
   lastPeerAddress = "";
@@ -1821,9 +1883,20 @@ window.addEventListener("hashchange", () => {
   }
 });
 
+function nudgeAutoReconnect(): void {
+  if (closing || !sessionEnded || session || connecting || !lastPeerAddress || lastDropWasClean) return;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  stopAutoReconnect();
+  startAutoReconnect(true);
+}
+
+window.addEventListener("online", nudgeAutoReconnect);
+document.addEventListener("visibilitychange", nudgeAutoReconnect);
+
 window.addEventListener("pagehide", (event) => {
   if (event?.persisted) return;
   closing = true;
+  stopAutoReconnect();
   qrScanner.stop();
   for (const t of timeline) {
     if (t.kind === "file") cleanupItemStorage(t);
