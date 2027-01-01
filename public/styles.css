@@ -165,11 +165,7 @@ body.in-session {
 }
 
 .shell.in-session .status {
-  margin-right: 6px;
-}
-
-.shell.in-session .status-detail {
-  max-width: 180px;
+  display: none;
 }
 
 .topbar-inner {
@@ -307,14 +303,6 @@ body.in-session {
   color: var(--text-2);
 }
 
-.status-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-3);
-}
-
 .status-label {
   flex: none;
   font-weight: 500;
@@ -341,27 +329,15 @@ body.in-session {
   display: none;
 }
 
-.status[data-state="direct"] .status-dot {
-  background: var(--ok);
-}
-
 .status[data-state="direct"] .status-label {
   color: var(--ok);
 }
 
-.status[data-state="loading"] .status-dot,
-.status[data-state="connecting"] .status-dot {
-  background: var(--warn);
-  animation: pulse 1.2s ease-in-out infinite;
-}
-
-.status[data-state="derp"] .status-dot,
-.status[data-state="webrtc-relay"] .status-dot {
-  background: var(--warn);
-}
-
-.status[data-state="error"] .status-dot {
-  background: var(--error);
+.status[data-state="loading"] .status-label,
+.status[data-state="connecting"] .status-label,
+.status[data-state="derp"] .status-label,
+.status[data-state="webrtc-relay"] .status-label {
+  color: var(--warn);
 }
 
 .status[data-state="error"] .status-label {
@@ -780,17 +756,6 @@ body.in-session {
 
 .peer-hint[data-tone="ok"] {
   color: var(--ok);
-}
-
-.peer-hint[data-tone="ok"]::before {
-  content: "";
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-right: 6px;
-  border-radius: 50%;
-  background: var(--ok);
-  vertical-align: 1px;
 }
 
 .peer-hint[data-tone="warn"] {
@@ -1308,31 +1273,6 @@ body.in-session {
   gap: 12px;
   font-size: 13px;
   color: var(--text-2);
-}
-
-.disconnected-status {
-  min-width: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.disconnected-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-3);
-}
-
-.disconnected-bar[data-state="reconnecting"] .disconnected-dot,
-.disconnected-bar[data-state="waiting"] .disconnected-dot {
-  background: var(--warn);
-  animation: pulse 1.2s ease-in-out infinite;
-}
-
-.disconnected-bar[data-state="exhausted"] .disconnected-dot {
-  background: var(--error);
 }
 
 .disconnected-text {
@@ -2498,12 +2438,6 @@ button.file-thumb:hover {
   .ghost-icon-btn {
     width: 36px;
     height: 36px;
-  }
-}
-
-@media (max-width: 480px) {
-  .shell.in-session .status-detail {
-    display: none;
   }
 }
 
