@@ -165,7 +165,11 @@ body.in-session {
 }
 
 .shell.in-session .status {
-  display: none;
+  margin-right: 6px;
+}
+
+.shell.in-session .status-detail {
+  max-width: 180px;
 }
 
 .topbar-inner {
@@ -641,10 +645,30 @@ body.in-session {
 
 .qr-frame[data-loading="true"] {
   background:
-    linear-gradient(var(--border), var(--border)) 18px 18px / 30px 30px no-repeat,
-    linear-gradient(var(--border), var(--border)) calc(100% - 18px) 18px / 30px 30px no-repeat,
-    linear-gradient(var(--border), var(--border)) 18px calc(100% - 18px) / 30px 30px no-repeat,
+    linear-gradient(var(--border-strong), var(--border-strong)) 16px 16px / 28px 28px no-repeat,
+    linear-gradient(var(--surface-subtle), var(--surface-subtle)) 20px 20px / 20px 20px no-repeat,
+    linear-gradient(var(--border-strong), var(--border-strong)) calc(100% - 16px) 16px / 28px 28px no-repeat,
+    linear-gradient(var(--surface-subtle), var(--surface-subtle)) calc(100% - 20px) 20px / 20px 20px no-repeat,
+    linear-gradient(var(--border-strong), var(--border-strong)) 16px calc(100% - 16px) / 28px 28px no-repeat,
+    linear-gradient(var(--surface-subtle), var(--surface-subtle)) 20px calc(100% - 20px) / 20px 20px no-repeat,
     var(--surface-subtle);
+}
+
+.qr-frame[data-loading="false"] {
+  cursor: pointer;
+  transition: border-color 0.12s ease, transform 0.08s ease;
+}
+
+.qr-frame[data-loading="false"]:hover {
+  border-color: var(--border-strong);
+}
+
+.qr-frame[data-loading="false"]:active {
+  transform: scale(0.985);
+}
+
+.qr-frame[data-copied="true"] {
+  border-color: var(--ok-border);
 }
 
 .qr-frame[data-loading="true"]::after {
@@ -744,6 +768,34 @@ body.in-session {
 }
 
 /* Join pane */
+
+.peer-hint {
+  min-height: 18px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-3);
+  transition: color 0.12s ease;
+}
+
+.peer-hint[data-tone="ok"] {
+  color: var(--ok);
+}
+
+.peer-hint[data-tone="ok"]::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  vertical-align: 1px;
+}
+
+.peer-hint[data-tone="warn"] {
+  color: var(--warn);
+}
 
 .connect-progress {
   margin-top: 10px;
@@ -1210,10 +1262,35 @@ body.in-session {
 /* Disconnected bar */
 
 .disconnected-bar {
+  position: relative;
   flex: none;
   padding: 10px 16px;
   border-top: 1px solid var(--border);
   background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.disconnected-progress {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  pointer-events: none;
+}
+
+.disconnected-bar[data-state="reconnecting"] .disconnected-progress {
+  opacity: 1;
+}
+
+.disconnected-progress-bar {
+  width: 34%;
+  height: 100%;
+  background: var(--warn);
+  animation: progressSlide 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .disconnected-bar:has(+ .chat-composer[hidden]) {
@@ -1233,7 +1310,36 @@ body.in-session {
   color: var(--text-2);
 }
 
+.disconnected-status {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.disconnected-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.disconnected-bar[data-state="reconnecting"] .disconnected-dot,
+.disconnected-bar[data-state="waiting"] .disconnected-dot {
+  background: var(--warn);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.disconnected-bar[data-state="exhausted"] .disconnected-dot {
+  background: var(--error);
+}
+
 .disconnected-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2392,6 +2498,12 @@ button.file-thumb:hover {
   .ghost-icon-btn {
     width: 36px;
     height: 36px;
+  }
+}
+
+@media (max-width: 480px) {
+  .shell.in-session .status-detail {
+    display: none;
   }
 }
 

@@ -105,12 +105,15 @@ type AppState =
       readonly silent: boolean;
       readonly retry: Fiber.Fiber<void, never> | null;
       readonly stage?: string;
+      readonly attempt?: number;
     }
   | { readonly _tag: "paired"; readonly session: PairedSession }
   | {
       readonly _tag: "disconnected";
       readonly reason: string;
       readonly clean: boolean;
+      readonly paused?: boolean;
+      readonly exhausted?: boolean;
       readonly retry: Fiber.Fiber<void, never> | null;
     }
   | { readonly _tag: "closing" };
@@ -260,8 +263,22 @@ function isLastDropClean(): boolean {
 
 function getDisconnectedLabel(): string {
   if (appState._tag === "disconnected") return appState.reason;
-  if (appState._tag === "connecting" && appState.priorEnded) return "Reconnecting…";
+  if (appState._tag === "connecting" && appState.priorEnded) {
+    const tries = AUTO_RECONNECT_DELAYS_MS.length;
+    const prefix = appState.attempt ? `Reconnecting (${appState.attempt}/${tries})` : "Reconnecting";
+    return appState.stage ? `${prefix} · ${appState.stage}` : `${prefix}…`;
+  }
   return "Peer disconnected.";
+}
+
+function getDisconnectedBarState(): string {
+  if (appState._tag === "connecting" && appState.priorEnded) return "reconnecting";
+  if (appState._tag !== "disconnected") return "clean";
+  if (appState.clean) return "clean";
+  if (appState.paused) return "paused";
+  if (appState.exhausted) return "exhausted";
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return "offline";
+  return appState.retry ? "waiting" : "exhausted";
 }
 
 function setDisconnectedLabel(label: string): void {
@@ -464,6 +481,38 @@ function updateEngineUI(): void {
     : "End-to-end encrypted. No account, no server storage.";
 }
 
+function updatePeerHint(): void {
+  const raw = ui.peerInput.value.trim();
+  if (!raw || isConnecting() || getSession()) {
+    ui.peerHint.textContent = "";
+    delete ui.peerHint.dataset.tone;
+    return;
+  }
+  const parsed = parseInviteInput(raw);
+  const addr = parsed.address;
+  const eng = addr ? detectAddressEngine(addr) : null;
+  if (eng) {
+    ui.peerHint.dataset.tone = "ok";
+    if (isPairingCode(addr)) {
+      ui.peerHint.textContent = "Pairing code ready";
+    } else if (/^https?:\/\//i.test(raw) || raw.includes("#")) {
+      ui.peerHint.textContent = "Invite link ready";
+    } else {
+      ui.peerHint.textContent = eng === "wasm" ? "Tailcat address ready" : "Direct address ready";
+    }
+    return;
+  }
+  // Only gently warn when input looks complete (e.g., 3 words, long string, or URL)
+  const wordCount = raw.split(/[\s_-]+/).filter(Boolean).length;
+  if (wordCount >= 3 || raw.length >= 24 || raw.includes("://")) {
+    ui.peerHint.dataset.tone = "warn";
+    ui.peerHint.textContent = "Check code, address, or link format";
+  } else {
+    ui.peerHint.textContent = "";
+    delete ui.peerHint.dataset.tone;
+  }
+}
+
 function updateConnectButton(): void {
   const hasValue = Boolean(ui.peerInput.value.trim());
   const dialing = isConnecting();
@@ -480,6 +529,8 @@ function updateConnectButton(): void {
     ui.connectProgress.hidden = true;
   }
   ui.peerInput.disabled = Boolean(dialing || getSession());
+  ui.pasteBtn.disabled = Boolean(dialing || getSession());
+  updatePeerHint();
 }
 
 function syncView(): void {
@@ -503,6 +554,7 @@ function syncView(): void {
   ui.chatComposer.hidden = !paired && !canQueue;
   ui.msgInput.placeholder = paired ? "Message" : "Message (queued)";
   ui.disconnectedBar.hidden = !ended || paired;
+  ui.disconnectedBar.dataset.state = getDisconnectedBarState();
   ui.disconnectedText.textContent = getDisconnectedLabel();
   ui.reconnectBtn.hidden = !ended || paired || !lastPeerAddress;
   ui.reconnectBtn.disabled = dialing;
@@ -532,7 +584,7 @@ function cancelConnect(): void {
   const { abort, priorEnded, retry } = appState;
   outgoingResumeToken = "";
   appState = priorEnded
-    ? { _tag: "disconnected", reason: "Connection lost.", clean: true, retry: null }
+    ? { _tag: "disconnected", reason: "Reconnect paused.", clean: false, paused: true, retry: null }
     : { _tag: "ready" };
   if (retry) Effect.runFork(Fiber.interrupt(retry));
   syncView();
@@ -1313,44 +1365,69 @@ function stopAutoReconnect(): void {
   Effect.runFork(Fiber.interrupt(f));
 }
 
-function startAutoReconnect(immediate = false): void {
-  if (appState._tag !== "disconnected" || appState.clean || appState.retry || !lastPeerAddress) return;
+let lastReconnectNudgeAt = 0;
+
+function startAutoReconnect(opts: { immediate?: boolean; startAttempt?: number } | boolean = false): void {
+  const immediate = typeof opts === "boolean" ? opts : Boolean(opts.immediate);
+  const startAttempt =
+    typeof opts === "boolean"
+      ? 0
+      : Math.max(0, Math.min(AUTO_RECONNECT_DELAYS_MS.length - 1, opts.startAttempt ?? 0));
+  if (appState._tag !== "disconnected" || appState.clean || appState.paused || appState.retry || !lastPeerAddress) return;
   const isLeader = !listener?.nodeKey || !lastPeerNodeKey || listener.nodeKey < lastPeerNodeKey;
-  const initialStagger = !immediate && !isLeader ? AUTO_RECONNECT_FOLLOWER_STAGGER_MS : 0;
+  const initialStagger = !immediate && startAttempt === 0 && !isLeader ? AUTO_RECONNECT_FOLLOWER_STAGGER_MS : 0;
+  const totalAttempts = AUTO_RECONNECT_DELAYS_MS.length;
 
   let fiber: Fiber.Fiber<void, never> | null = null;
   const loop = Effect.gen(function* () {
-    for (let i = 0; i < AUTO_RECONNECT_DELAYS_MS.length; i += 1) {
-      const baseDelay = i === 0 && immediate ? 0 : AUTO_RECONNECT_DELAYS_MS[i] + (i === 0 ? initialStagger : 0);
+    for (let i = startAttempt; i < totalAttempts; i += 1) {
+      const attemptNum = i + 1;
+      const baseDelay =
+        i === startAttempt && immediate
+          ? 0
+          : AUTO_RECONNECT_DELAYS_MS[i] + (i === 0 ? initialStagger : 0);
       if (baseDelay > 0) {
         let remainingMs = baseDelay;
         while (remainingMs > 0) {
-          if (appState._tag !== "disconnected" || appState.clean || !lastPeerAddress) return;
+          if (appState._tag !== "disconnected" || appState.clean || appState.paused || !lastPeerAddress) return;
+          if (typeof navigator !== "undefined" && navigator.onLine === false) {
+            setDisconnectedLabel("Offline · waiting for network…");
+            syncView();
+            yield* Effect.sleep(1000);
+            continue;
+          }
           const secs = Math.max(1, Math.ceil(remainingMs / 1000));
-          setDisconnectedLabel(`Reconnecting in ${secs}s…`);
+          setDisconnectedLabel(`Reconnecting in ${secs}s (${attemptNum}/${totalAttempts})…`);
           syncView();
           const step = Math.min(1000, remainingMs);
           yield* Effect.sleep(step);
           remainingMs -= step;
         }
       }
-      if (appState._tag !== "disconnected" || appState.clean || !lastPeerAddress) return;
+      if (appState._tag !== "disconnected" || appState.clean || appState.paused || !lastPeerAddress) return;
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        setDisconnectedLabel("Offline · waiting to reconnect…");
+        setDisconnectedLabel("Offline · waiting for network…");
         syncView();
-        yield* Effect.sleep(2000);
+        yield* Effect.sleep(1000);
         i -= 1;
         continue;
       }
       if (!isConnecting()) {
-        setDisconnectedLabel("Reconnecting…");
+        setDisconnectedLabel(`Reconnecting (${attemptNum}/${totalAttempts})…`);
         syncView();
-        yield* Effect.promise(() => connectToPeer(lastPeerAddress, { silent: true, isReconnect: true }));
+        yield* Effect.promise(() =>
+          connectToPeer(lastPeerAddress, { silent: true, isReconnect: true, attempt: attemptNum }),
+        );
       }
-      if (appState._tag !== "disconnected" || appState.clean) return;
+      if (appState._tag !== "disconnected" || appState.clean || appState.paused || appState.exhausted) return;
     }
-    if (appState._tag === "disconnected" && !appState.clean) {
-      setDisconnectedLabel("Connection lost.");
+    if (appState._tag === "disconnected" && !appState.clean && !appState.paused) {
+      appState = {
+        ...appState,
+        exhausted: true,
+        reason: `Couldn't reach peer after ${totalAttempts} tries. They may be offline or reloaded.`,
+      };
+      syncView();
     }
   }).pipe(
     Effect.ensuring(
@@ -1364,7 +1441,7 @@ function startAutoReconnect(immediate = false): void {
   );
 
   fiber = Effect.runFork(loop);
-  appState = { ...appState, retry: fiber };
+  appState = { ...appState, exhausted: false, retry: fiber };
   syncView();
 }
 
@@ -1613,7 +1690,7 @@ async function handleIncomingConnection(conn: TransportConn): Promise<void> {
 
 async function connectToPeer(
   rawValue?: string,
-  { silent = false, isReconnect = false }: { silent?: boolean; isReconnect?: boolean } = {},
+  { silent = false, isReconnect = false, attempt }: { silent?: boolean; isReconnect?: boolean; attempt?: number } = {},
 ): Promise<void> {
   if (isConnecting() || getSession()) return;
   if (!silent) clearAlert();
@@ -1640,7 +1717,7 @@ async function connectToPeer(
   if (!silent) stopAutoReconnect();
   const retry = silent ? getRetryFiber() : null;
   const initialStage = isPairingCode(address) ? "Verifying code…" : "Opening direct P2P…";
-  appState = { _tag: "connecting", abort: controller, priorEnded, silent, retry, stage: initialStage };
+  appState = { _tag: "connecting", abort: controller, priorEnded, silent, retry, stage: initialStage, attempt };
   syncView();
 
   const setStage = (stage: string) => {
@@ -1648,6 +1725,7 @@ async function connectToPeer(
     if (appState.stage === stage) return;
     appState = { ...appState, stage };
     ui.connectStage.textContent = stage;
+    if (appState.priorEnded) ui.disconnectedText.textContent = getDisconnectedLabel();
     renderTransport();
   };
 
@@ -1689,18 +1767,35 @@ async function connectToPeer(
     const isCurrentAttempt = appState._tag === "connecting" && appState.abort === controller;
     if (isCurrentAttempt) {
       if (!getSession()) outgoingResumeToken = "";
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isReconnect && /Wrong pairing code|Pairing rejected/i.test(msg)) {
+        // Pairing code rotated/expired — retrying the same dead code won't succeed.
+        const priorRetry = appState.retry;
+        appState = {
+          _tag: "disconnected",
+          reason: "Peer code changed. Enter the new code or start a new session.",
+          clean: false,
+          exhausted: true,
+          retry: null,
+        };
+        if (priorRetry) Effect.runFork(Fiber.interrupt(priorRetry));
+        syncView();
+        return;
+      }
       if (!silent && !isFatal() && (err as { name?: string })?.name !== "AbortError") {
-        showAlert(err instanceof Error ? err.message : String(err));
+        showAlert(msg);
       }
     }
   } finally {
     if (dialTimer) clearTimeout(dialTimer);
     controller.signal.removeEventListener("abort", closeOnAbort);
     if (appState._tag === "connecting" && appState.abort === controller) {
+      const shouldResumeBackoff = appState.priorEnded && !appState.silent && !appState.retry;
       appState = appState.priorEnded
         ? { _tag: "disconnected", reason: "Connection lost.", clean: false, retry: appState.retry }
         : { _tag: "ready" };
       syncView();
+      if (shouldResumeBackoff) startAutoReconnect({ startAttempt: 1 });
     }
   }
 }
@@ -2086,17 +2181,27 @@ function submitChatMessage(): void {
 ui.alertClose.addEventListener("click", clearAlert);
 ui.copyCode.addEventListener("click", () => copyText(runtime?.pairingCode, ui.copyCode));
 ui.pairingCode.addEventListener("click", () => copyText(runtime?.pairingCode, ui.copyCode, ui.pairingCode));
+ui.qrCode.addEventListener("click", () => {
+  if (ui.qrCode.dataset.loading === "true" || !listener?.address) return;
+  copyText(inviteLink(), ui.copyLink, ui.qrCode);
+});
 ui.rotateCode.addEventListener("click", async () => {
   const targetRuntime = runtime;
   const seq = bootSeq;
   if (!targetRuntime?.rotatePairingCode) return;
   ui.rotateCode.disabled = true;
+  ui.copyCode.disabled = true;
+  ui.pairingCode.disabled = true;
+  ui.codeBlock.dataset.loading = "true";
+  ui.pairingCode.dataset.loading = "true";
+  ui.pairingCode.innerHTML = `<span class="skel-bar" aria-hidden="true"></span>`;
   ui.rotateCode.classList.add("spinning");
-  ui.pairingCode.textContent = "…";
   try {
     await targetRuntime.rotatePairingCode();
   } catch (err) {
     if (seq !== bootSeq || runtime !== targetRuntime || isFatal()) return;
+    ui.codeBlock.dataset.loading = "false";
+    ui.pairingCode.dataset.loading = "false";
     ui.pairingCode.textContent = "Unavailable";
     syncSettingsPair();
     showAlert(`Could not rotate code: ${err instanceof Error ? err.message : String(err)}`);
@@ -2109,6 +2214,30 @@ ui.rotateCode.addEventListener("click", async () => {
 });
 ui.copyLink.addEventListener("click", () => copyText(inviteLink(), ui.copyLink));
 ui.copyAddr.addEventListener("click", () => copyText(listener?.address, ui.copyAddr));
+
+const canReadClipboard = typeof navigator.clipboard?.readText === "function";
+ui.pasteBtn.hidden = !canReadClipboard;
+ui.pasteBtn.addEventListener("click", async () => {
+  if (!canReadClipboard || isConnecting() || getSession()) return;
+  try {
+    const text = (await navigator.clipboard.readText()).trim();
+    if (!text) return;
+    ui.peerInput.value = text;
+    updateConnectButton();
+    ui.peerInput.focus();
+  } catch {
+    showAlert("Clipboard access denied. Paste into the field directly.");
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (ui.settingsDialog.open || ui.scanDialog.open || ui.previewDialog.open) return;
+  if (isConnecting()) {
+    e.preventDefault();
+    cancelConnect();
+  }
+});
 
 let peerInputJustFocused = false;
 ui.peerInput.addEventListener("focus", () => {
@@ -2182,9 +2311,9 @@ ui.fileInput.addEventListener("change", () => {
 ui.reconnectBtn.addEventListener("click", () => {
   if (lastPeerAddress && !isConnecting() && !getSession()) {
     stopAutoReconnect();
-    appState = { _tag: "disconnected", reason: "Reconnecting…", clean: false, retry: null };
+    appState = { _tag: "disconnected", reason: "Reconnecting…", clean: false, paused: false, exhausted: false, retry: null };
     syncView();
-    void connectToPeer(lastPeerAddress, { isReconnect: true });
+    void connectToPeer(lastPeerAddress, { isReconnect: true, attempt: 1 });
   }
 });
 ui.resumeSessionBtn.addEventListener("click", () => {
@@ -2210,10 +2339,12 @@ ui.resumeSessionBtn.addEventListener("click", () => {
     _tag: "disconnected",
     reason: "Reconnecting…",
     clean: false,
+    paused: false,
+    exhausted: false,
     retry: null,
   };
   syncView();
-  void connectToPeer(lastPeerAddress, { isReconnect: true });
+  void connectToPeer(lastPeerAddress, { isReconnect: true, attempt: 1 });
 });
 ui.dismissResumeBtn.addEventListener("click", () => {
   pendingSavedSession = null;
@@ -2223,7 +2354,7 @@ ui.dismissResumeBtn.addEventListener("click", () => {
 ui.cancelReconnectBtn.addEventListener("click", () => {
   stopAutoReconnect();
   if (isConnecting()) cancelConnect();
-  appState = { _tag: "disconnected", reason: "Connection lost.", clean: true, retry: null };
+  appState = { _tag: "disconnected", reason: "Reconnect paused.", clean: false, paused: true, retry: null };
   syncView();
 });
 ui.newSessionBtn.addEventListener("click", () => {
@@ -2449,22 +2580,40 @@ window.addEventListener("hashchange", () => {
   }
 });
 
-function nudgeAutoReconnect(): void {
+function nudgeAutoReconnect(forceOnline = false): void {
   if (isClosing()) return;
-  if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  if (!forceOnline && typeof document !== "undefined" && document.visibilityState === "hidden") return;
   const sess = getSession();
   if (sess && !sess.closed) {
     sess.probeNow();
     return;
   }
-  if (appState._tag !== "disconnected" || appState.clean || !lastPeerAddress) return;
-  stopAutoReconnect();
-  startAutoReconnect(true);
+  if (appState._tag !== "disconnected" || appState.clean || appState.paused || !lastPeerAddress) return;
+  const now = performance.now();
+  // Always retry immediately when network comes back online.
+  // For focus/visibilitychange, never reset an active retry loop or spam on rapid alt-tabs.
+  if (forceOnline) {
+    lastReconnectNudgeAt = now;
+    stopAutoReconnect();
+    startAutoReconnect({ immediate: true });
+    return;
+  }
+  if (appState.retry) return;
+  const cooldown = appState.exhausted ? 10_000 : 4000;
+  if (now - lastReconnectNudgeAt < cooldown) return;
+  lastReconnectNudgeAt = now;
+  startAutoReconnect({ immediate: true });
 }
 
-window.addEventListener("online", nudgeAutoReconnect);
-window.addEventListener("focus", nudgeAutoReconnect);
-document.addEventListener("visibilitychange", nudgeAutoReconnect);
+window.addEventListener("online", () => nudgeAutoReconnect(true));
+window.addEventListener("offline", () => {
+  if (appState._tag === "disconnected" && !appState.clean && !appState.paused) {
+    setDisconnectedLabel("Offline · waiting for network…");
+    syncView();
+  }
+});
+window.addEventListener("focus", () => nudgeAutoReconnect(false));
+document.addEventListener("visibilitychange", () => nudgeAutoReconnect(false));
 
 window.addEventListener("pagehide", (event) => {
   if (event?.persisted) return;

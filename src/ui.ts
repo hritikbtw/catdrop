@@ -65,6 +65,8 @@ export function getUiRefs() {
     copyNote: el<HTMLSpanElement>("copy-note"),
     qrCode: el<HTMLDivElement>("qr-code"),
     peerInput: el<HTMLInputElement>("peer-input"),
+    pasteBtn: el<HTMLButtonElement>("paste-btn"),
+    peerHint: el<HTMLDivElement>("peer-hint"),
     connectProgress: el<HTMLDivElement>("connect-progress"),
     connectStage: el<HTMLSpanElement>("connect-stage"),
     connectBtn: el<HTMLButtonElement>("connect-btn"),
