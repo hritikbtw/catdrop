@@ -1,3 +1,22 @@
+let jsQrLoadPromise: Promise<boolean> | null = null;
+
+function ensureJsQrLoaded(): Promise<boolean> {
+  if (typeof globalThis.jsQR === "function") return Promise.resolve(true);
+  if (jsQrLoadPromise) return jsQrLoadPromise;
+  jsQrLoadPromise = new Promise<boolean>((resolve) => {
+    const script = document.createElement("script");
+    script.src = new URL("./vendor/jsQR.js", location.href).href;
+    script.async = true;
+    script.onload = () => resolve(typeof globalThis.jsQR === "function");
+    script.onerror = () => {
+      jsQrLoadPromise = null;
+      resolve(false);
+    };
+    document.head.appendChild(script);
+  });
+  return jsQrLoadPromise;
+}
+
 export function renderQrSvg(container: HTMLElement, link: string): void {
   container.replaceChildren();
   if (!link || typeof globalThis.qrcode !== "function") return;
@@ -11,8 +30,12 @@ export function renderQrSvg(container: HTMLElement, link: string): void {
       cellSize: 4,
       margin: 6,
       scalable: true,
-      alt: "QR code to pair with Telepathy",
     });
+    const svg = container.querySelector("svg");
+    if (svg) {
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", "QR code to pair with Telepathy");
+    }
   } catch {
     container.textContent = "QR unavailable";
   }
@@ -130,10 +153,6 @@ export function createQrScanner(deps: QrScannerDeps) {
       deps.showAlert("Camera access is not available in this browser.");
       return;
     }
-    if (typeof globalThis.BarcodeDetector !== "function" && typeof globalThis.jsQR !== "function") {
-      deps.showAlert("QR scanning is not supported in this browser.");
-      return;
-    }
     if (!deps.dialog.open) deps.dialog.showModal();
     stop();
     const state: ScannerState = {
@@ -147,25 +166,48 @@ export function createQrScanner(deps: QrScannerDeps) {
     scanner = state;
     deps.status.textContent = "Starting camera…";
     try {
-      state.stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
-      });
+      const detectorReady = (async (): Promise<InstanceType<NonNullable<typeof globalThis.BarcodeDetector>> | null> => {
+        if (typeof globalThis.BarcodeDetector === "function") {
+          try {
+            const fmts = (await globalThis.BarcodeDetector.getSupportedFormats?.()) ?? ["qr_code"];
+            if (fmts.includes("qr_code")) {
+              return new globalThis.BarcodeDetector({ formats: ["qr_code"] });
+            }
+          } catch {}
+        }
+        return null;
+      })();
+      const [stream, detector] = await Promise.all([
+        navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        }),
+        detectorReady,
+      ]);
+      state.stream = stream;
       if (scanner !== state || !state.active) {
         stopScanTracks(state);
         return;
       }
+      if (!detector) {
+        const loaded = await ensureJsQrLoaded();
+        if (scanner !== state || !state.active) {
+          stopScanTracks(state);
+          return;
+        }
+        if (!loaded) {
+          stop();
+          if (deps.dialog.open) deps.dialog.close();
+          deps.showAlert("QR scanning is not supported in this browser.");
+          return;
+        }
+      }
+      state.detector = detector;
       deps.video.srcObject = state.stream;
       await deps.video.play();
-      if (typeof globalThis.BarcodeDetector === "function") {
-        try {
-          const fmts = (await globalThis.BarcodeDetector.getSupportedFormats?.()) ?? ["qr_code"];
-          if (fmts.includes("qr_code")) {
-            state.detector = new globalThis.BarcodeDetector({ formats: ["qr_code"] });
-          }
-        } catch {
-          state.detector = null;
-        }
+      if (scanner !== state || !state.active) {
+        stopScanTracks(state);
+        return;
       }
       deps.status.textContent = "Point your camera at the peer's QR code.";
       state.timer = setInterval(() => {
@@ -173,7 +215,8 @@ export function createQrScanner(deps: QrScannerDeps) {
       }, 180);
     } catch (err) {
       stopScanTracks(state);
-      if (scanner === state) scanner = null;
+      if (scanner !== state || !state.active) return;
+      scanner = null;
       const e = err as { name?: string; message?: string };
       deps.status.textContent =
         e?.name === "NotAllowedError"

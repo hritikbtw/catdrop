@@ -67,6 +67,41 @@ const DERP_LANE_TIMEOUT_MS = 3500;
 const WEBRTC_WAIT_MS = 6500;
 const ICE_RESTART_GRACE_MS = 8000;
 const PEER_GONE_GRACE_MS = 25_000;
+const FASTEST_REGION_KEY = "telepathy:fastestRegion";
+
+const sharedDerpMaps = new Map<string, Promise<DerpMap>>();
+
+export function primeDerpMap(url: string, promise: Promise<DerpMap | null>): void {
+  if (sharedDerpMaps.has(url)) return;
+  const p = promise.then((m) => {
+    if (!m) {
+      sharedDerpMaps.delete(url);
+      throw new Error("Could not load DERP map");
+    }
+    return m;
+  });
+  p.catch(() => {
+    if (sharedDerpMaps.get(url) === p) sharedDerpMaps.delete(url);
+  });
+  sharedDerpMaps.set(url, p);
+}
+
+function readCachedRegionId(): number | undefined {
+  try {
+    const raw = globalThis.localStorage?.getItem(FASTEST_REGION_KEY);
+    if (!raw) return undefined;
+    const n = Number(raw);
+    return Number.isInteger(n) && n > 0 ? n : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveCachedRegionId(regionId: number): void {
+  try {
+    globalThis.localStorage?.setItem(FASTEST_REGION_KEY, String(regionId));
+  } catch {}
+}
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
@@ -101,11 +136,15 @@ interface SessionRecord {
   peerPub: Uint8Array;
   pendingCandidates: RTCIceCandidateInit[];
   isDialer: boolean;
+  useListenDerp?: boolean;
+  isPake?: boolean;
+  pakeSeq?: number;
   dialRegionId?: number;
   sendCtrl: (ctrl: Record<string, unknown>) => void;
   txLanes: TxLanes;
   onAnswerDeclined?: (() => void) | null;
   onAnswer?: ((sdp: RTCSessionDescriptionInit) => Promise<void>) | null;
+  notifyReady?: (() => void) | null;
   onRestartAnswer?: ((sdp: RTCSessionDescriptionInit) => Promise<void>) | null;
   onIce?: ((candidate: RTCIceCandidateInit) => Promise<void>) | null;
 }
@@ -166,10 +205,40 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
   let savedDerpMapURL: string | null = null;
 
   const listenKeyPair = nacl.box.keyPair();
+  const listenKeyHex = toHex(listenKeyPair.publicKey);
   const listenPsk = nacl.randomBytes(32);
   let listenRegion: DerpRegion | null = null;
   let listenDerp: DerpClient | null = null;
   let listenAddress = "";
+
+  // Allow outgoing same-region dials to reuse the already-open listenDerp socket (saves ~600ms).
+  const listenDialPacketHandlers = new Map<string, (pkt: Uint8Array) => void>();
+  const listenDialCiphers = new Map<string, PeerCipher>();
+  const listenDialPairedCodes = new Map<string, { targetPub: Uint8Array; cipher: PeerCipher }>();
+  const listenDialPakeWaiters = new Map<string, (bytes: Uint8Array) => void>();
+  const listenDialClient = {
+    keyPair: listenKeyPair,
+    get url() {
+      return listenDerp?.url || "";
+    },
+    get ready() {
+      return Boolean(listenDerp?.ready);
+    },
+    get closed() {
+      return !listenDerp || listenDerp.closed;
+    },
+    sendPacket(destPub: Uint8Array, payload: Uint8Array) {
+      if (!listenDerp?.ready || listenDerp.closed) throw new Error("DERP relay is not connected");
+      listenDerp.sendPacket(destPub, payload);
+    },
+    close() {
+      // Never close listenDerp from a dialer path.
+    },
+    packetHandlers: listenDialPacketHandlers,
+    ciphers: listenDialCiphers,
+    pairedCodes: listenDialPairedCodes,
+    pakeWaiters: listenDialPakeWaiters,
+  } as unknown as DialDerpClient;
 
   // Separate DERP rendezvous socket for CPace short-code pairing.
   let pairingCode = "";
@@ -399,6 +468,56 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     onTransportChange?.(Array.from(peers.values()));
   }
 
+  function getSessionRelay(s: SessionRecord): DerpClient | null {
+    if (s.isDialer) {
+      if (s.useListenDerp) return listenDerp;
+      return s.dialRegionId !== undefined ? dialClients.get(s.dialRegionId) || null : null;
+    }
+    if (s.isPake) return s.pakeSeq === pakeSeq ? pakeDerp : null;
+    return listenDerp;
+  }
+
+  function isSessionRelayReady(s: SessionRecord): boolean {
+    return Boolean(getSessionRelay(s)?.ready);
+  }
+
+  function reconcilePeerState(peerNodeKey: string): void {
+    let anyOpen = false;
+    let anyDc = false;
+    let anyNegotiating = false;
+    let anyReady = false;
+    for (const s of sessions.values()) {
+      if (s.stream.closed || s.stream.peerNodeKey !== peerNodeKey) continue;
+      anyOpen = true;
+      if (s.stream.usingDC) anyDc = true;
+      else if (s.stream.pc || s.stream.dc || s.notifyReady || s.onAnswerDeclined) anyNegotiating = true;
+      if (isSessionRelayReady(s)) anyReady = true;
+    }
+    if (!anyOpen) {
+      peers.delete(peerNodeKey);
+      emitTransport();
+      return;
+    }
+    if (anyDc) return;
+    if (!anyReady) {
+      const cur = peers.get(peerNodeKey);
+      if (cur?.state !== "connecting" || cur.detail !== "reconnecting relay") {
+        setPeerState(peerNodeKey, { state: "connecting", detail: "reconnecting relay" });
+      }
+      return;
+    }
+    if (anyNegotiating) {
+      const cur = peers.get(peerNodeKey);
+      if (cur?.state !== "connecting" || cur.detail) {
+        setPeerState(peerNodeKey, { state: "connecting" });
+      }
+      return;
+    }
+    if (peers.get(peerNodeKey)?.state !== "derp") {
+      setPeerState(peerNodeKey, { state: "derp" });
+    }
+  }
+
   function setPeerState(peerNodeKey: string, next: Omit<PeerTransportInfo, "peerNodeKey"> | null): void {
     if (!next) peers.delete(peerNodeKey);
     else peers.set(peerNodeKey, { ...next, peerNodeKey });
@@ -406,11 +525,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
   }
 
   function removePeerIfIdle(peerNodeKey: string): void {
-    for (const s of sessions.values()) {
-      if (s.stream.peerNodeKey === peerNodeKey && !s.stream.closed) return;
-    }
-    peers.delete(peerNodeKey);
-    emitTransport();
+    reconcilePeerState(peerNodeKey);
   }
 
   function startStatsLoop(stream: StreamConn, pc: RTCPeerConnection): void {
@@ -580,6 +695,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     stream: StreamConn,
     pc: RTCPeerConnection,
     sendCtrl: (ctrl: Record<string, unknown>) => void,
+    onReady?: () => void,
   ): void {
     pc.onicecandidate = (event) => {
       if (!event.candidate || stream.closed) return;
@@ -591,8 +707,10 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       } catch {}
     };
     pc.ondatachannel = (event) => {
+      if (stream.closed || stream.pc !== pc) return;
       stream.attachDataChannel(event.channel, () => {
         startStatsLoop(stream, pc);
+        onReady?.();
       });
     };
   }
@@ -619,6 +737,29 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       cipher = cipherMap.get(primaryHex)?.cipher || null;
       if (!cipher) return;
     } else {
+      if (
+        ciphertext.length >= 1 + SID_LEN &&
+        (ciphertext[0] === PKT_PAKE_RESP || ciphertext[0] === PKT_PAKE_OK || ciphertext[0] === PKT_PAKE_ERR)
+      ) {
+        const waiter = listenDialPakeWaiters.get(toHex(ciphertext.subarray(1, 1 + SID_LEN)));
+        if (waiter) {
+          waiter(ciphertext);
+          return;
+        }
+      }
+      const dialCipher = listenDialCiphers.get(primaryHex);
+      if (dialCipher) {
+        const dialPlain =
+          ciphertext[0] === GCM_PKT_TAG ? await dialCipher.openAsync(ciphertext) : dialCipher.open(ciphertext);
+        if (dialPlain && dialPlain.length >= 1 + SID_LEN) {
+          const pktSid = toHex(dialPlain.subarray(1, 1 + SID_LEN));
+          const ds = sessions.get(pktSid);
+          if (ds?.isDialer && ds.useListenDerp) {
+            await handleDecryptedDialerPacket(ds, dialPlain);
+            return;
+          }
+        }
+      }
       cipher = cipherMap.get(primaryHex)?.cipher || getServerCipherForPeer(srcPub);
     }
     const plain = ciphertext[0] === GCM_PKT_TAG ? await cipher.openAsync(ciphertext) : cipher.open(ciphertext);
@@ -631,7 +772,18 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
 
     if (kind === PKT_DATA) {
       const session = sessions.get(sid);
-      if (session) session.stream.pushDerpData(body);
+      if (session) {
+        session.stream.clearPeerGoneTimer();
+        const hadPending = Boolean(session.stream.pc || session.stream.dc || session.notifyReady);
+        if (!session.stream.usingDC && hadPending) {
+          session.stream.fallbackToDerp(false);
+        }
+        session.notifyReady?.();
+        if (!session.stream.usingDC && hadPending) {
+          reconcilePeerState(peerNodeKey);
+        }
+        session.stream.pushDerpData(body);
+      }
       return;
     }
     if (kind !== PKT_CTRL) return;
@@ -648,18 +800,21 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       if (sessions.has(sid)) return;
       const peerPub = srcPub.slice();
       const txLanes = makeTxLanes();
+      const sessionPakeSeq = isPake ? pakeSeq : undefined;
+      const activeRelay = () => (isPake ? (sessionPakeSeq === pakeSeq ? pakeDerp : null) : listenDerp);
       let sessionObj: SessionRecord | null = null;
       const sendCtrl = (ctrl: Record<string, unknown>) => {
-        const active = isPake ? pakeDerp : listenDerp;
+        const active = activeRelay();
         if (active?.ready) sendEncrypted(active, peerPub, cipher!, encodeCtrl(sidBytes, ctrl));
       };
       const sendData = (seq: number, chunk: Uint8Array) => {
-        const primary = isPake ? pakeDerp : listenDerp;
+        const primary = activeRelay();
         const active = pickTxClient(primary, txLanes);
         if (active?.ready) {
           sendEncryptedData(active, peerPub, cipher!, encodeData(sidBytes, seq, chunk), txLanes, primary);
         }
       };
+      let readyTimer: ReturnType<typeof setTimeout> | null = null;
       const stream = new StreamConn({
         idBytes: sidBytes,
         peerNodeKey,
@@ -667,28 +822,62 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         onData: sendData,
         getDerpWindow: () => getTxWindow(txLanes),
         onEnsureDerpLanes: () => {
-          if (sessionObj) ensureTxLanes(sessionObj, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
+          if (sessionObj) ensureTxLanes(sessionObj, () => activeRelay()?.url || null);
         },
         onClose: () => {
+          if (readyTimer) {
+            clearTimeout(readyTimer);
+            readyTimer = null;
+          }
           closeTxLanes(txLanes);
           sessions.delete(sid);
           removeLaneAliasesFor(primaryHex, sid);
           removePeerIfIdle(peerNodeKey);
         },
       });
-      sessionObj = { stream, cipher, peerPub, pendingCandidates: [], isDialer: false, sendCtrl, txLanes };
+      let notified = false;
+      const notifyReady = () => {
+        if (notified || stream.closed) return;
+        notified = true;
+        if (readyTimer) {
+          clearTimeout(readyTimer);
+          readyTimer = null;
+        }
+        if (sessionObj) sessionObj.notifyReady = null;
+        onConnection?.(stream);
+      };
+      sessionObj = {
+        stream,
+        cipher,
+        peerPub,
+        pendingCandidates: [],
+        isDialer: false,
+        isPake,
+        pakeSeq: sessionPakeSeq,
+        sendCtrl,
+        txLanes,
+        notifyReady,
+      };
       sessions.set(sid, sessionObj);
       const tryingWebRTC = Boolean(msg.webrtc && webRTCEnabled);
-      setPeerState(peerNodeKey, {
-        state: tryingWebRTC ? "connecting" : "derp",
-      });
+      reconcilePeerState(peerNodeKey);
       // Eagerly initialize AES-256-GCM (15x faster than pure-JS NaCl), and pre-warm
       // DERP TX lanes immediately when WebRTC isn't being attempted.
       void cipher.initGcm();
       if (!tryingWebRTC) {
-        ensureTxLanes(sessionObj, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
+        ensureTxLanes(sessionObj, () => activeRelay()?.url || null);
+        notifyReady();
+        reconcilePeerState(peerNodeKey);
+      } else {
+        readyTimer = setTimeout(() => {
+          if (!stream.closed && !stream.usingDC) {
+            stream.fallbackToDerp(false);
+            if (sessionObj) ensureTxLanes(sessionObj, () => activeRelay()?.url || null);
+          }
+          notifyReady();
+          reconcilePeerState(peerNodeKey);
+        }, WEBRTC_WAIT_MS + 1500);
       }
-      onConnection?.(stream);
       return;
     }
 
@@ -699,11 +888,13 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
 
     if (msg.type === "derp-lanes") {
       // Peer locked onto DERP (e.g. WebRTC wait timed out) — sync listener UI & warm our TX lanes too.
-      if (!stream.usingDC && stream.pc) {
-        stream.fallbackToDerp(false);
-        setPeerState(peerNodeKey, { state: "derp" });
+      const hadPending = Boolean(stream.pc || stream.dc || session.notifyReady);
+      if (!stream.usingDC && hadPending) {
+        if (stream.pc || stream.dc) stream.fallbackToDerp(false);
       }
-      ensureTxLanes(session, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
+      ensureTxLanes(session, () => getSessionRelay(session)?.url || null);
+      session.notifyReady?.();
+      if (!stream.usingDC && hadPending) reconcilePeerState(peerNodeKey);
       registerLaneAliases(primaryHex, msg.keys);
       const gcmOk = msg.gcm ? await session.cipher.initGcm() : false;
       try {
@@ -744,44 +935,63 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         return;
       }
       if (!webRTCEnabled || typeof RTCPeerConnection !== "function") {
+        if (stream.closed || stream.usingDC) return;
+        stream.fallbackToDerp(false);
         try {
           session.sendCtrl({ type: "answer-declined" });
         } catch {}
-        setPeerState(peerNodeKey, { state: "derp" });
-        ensureTxLanes(session, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
+        ensureTxLanes(session, () => getSessionRelay(session)?.url || null);
+        session.notifyReady?.();
+        reconcilePeerState(peerNodeKey);
         return;
       }
+      if (stream.closed || stream.usingDC || stream.pc || !session.notifyReady) return;
+      let pc: RTCPeerConnection | null = null;
       try {
-        const pc = new RTCPeerConnection(makeIceConfig());
+        pc = new RTCPeerConnection(makeIceConfig());
         stream.pc = pc;
-        setupReceiverIce(stream, pc, session.sendCtrl);
+        const curPc = pc;
+        setupReceiverIce(stream, curPc, session.sendCtrl, () => session.notifyReady?.());
         watchPeerConnection(
           stream,
-          pc,
+          curPc,
           peerNodeKey,
           () => {
-            if (!stream.usingDC) {
-              setPeerState(peerNodeKey, { state: "derp" });
-              ensureTxLanes(session, () => (isPake ? pakeDerp?.url : listenDerp?.url) || null);
+            if (!stream.closed && !stream.usingDC && stream.pc === curPc) {
+              stream.fallbackToDerp(false);
+              ensureTxLanes(session, () => getSessionRelay(session)?.url || null);
+              session.notifyReady?.();
+              reconcilePeerState(peerNodeKey);
             }
           },
           () => triggerIceRestart(session),
         );
-        await pc.setRemoteDescription(sdp);
+        await curPc.setRemoteDescription(sdp);
+        if (stream.closed || stream.pc !== curPc) return;
         for (const c of session.pendingCandidates) {
-          await pc.addIceCandidate(c).catch(() => {});
+          await curPc.addIceCandidate(c).catch(() => {});
         }
         session.pendingCandidates = [];
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        if (pc.localDescription) {
+        const answer = await curPc.createAnswer();
+        await curPc.setLocalDescription(answer);
+        if (stream.closed || stream.pc !== curPc) return;
+        if (curPc.localDescription) {
           session.sendCtrl({
             type: "answer",
-            sdp: pc.localDescription.toJSON(),
+            sdp: curPc.localDescription.toJSON(),
           });
         }
       } catch {
-        setPeerState(peerNodeKey, { state: "derp" });
+        if (stream.closed || (pc && stream.pc !== pc)) return;
+        if (!stream.usingDC) {
+          stream.fallbackToDerp(false);
+          try {
+            session.sendCtrl({ type: "answer-declined" });
+          } catch {}
+          ensureTxLanes(session, () => getSessionRelay(session)?.url || null);
+          session.notifyReady?.();
+          reconcilePeerState(peerNodeKey);
+        }
       }
       return;
     }
@@ -834,7 +1044,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         try {
           derp.sendPacket(srcPub, concatBytes(new Uint8Array([PKT_PAKE_ERR]), sidBytes));
         } catch {}
-        void rotatePairingCode();
+        rotatePairingCodeInBackground();
         return;
       }
       const Ya = bytes.subarray(1 + SID_LEN, 1 + SID_LEN + 32);
@@ -867,7 +1077,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
           derp.sendPacket(srcPub, concatBytes(new Uint8Array([PKT_PAKE_ERR]), sidBytes));
         } catch {}
         if (pakeFailures >= PAKE_MAX_FAILURES && !closed) {
-          void rotatePairingCode();
+          rotatePairingCodeInBackground();
         }
         return;
       }
@@ -882,29 +1092,60 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     }
   }
 
-  async function ensureDerpMap(url: string): Promise<DerpMap> {
-    if (!derpMapCache) derpMapCache = await Effect.runPromise(fetchDerpMapEffect(url));
-    return derpMapCache;
+  function rotatePairingCodeInBackground(attempt = 0, preferredRegionId?: number): Promise<void> {
+    if (closed) return Promise.resolve();
+    const expectedSeq = pakeSeq + 1;
+    return rotatePairingCode(preferredRegionId).then(
+      () => {},
+      () => {
+        if (closed || pakeSeq !== expectedSeq || pakeDerp) return;
+        if (attempt >= 4) {
+          onPairingCodeChange?.("Unavailable");
+          return;
+        }
+        const delay = Math.min(16_000, 2000 * Math.pow(2, attempt));
+        scheduleReconnect("pake", delay, () => rotatePairingCodeInBackground(attempt + 1, preferredRegionId));
+      },
+    );
   }
 
-  async function rotatePairingCode(): Promise<string> {
+  async function ensureDerpMap(url: string): Promise<DerpMap> {
+    if (derpMapCache) return derpMapCache;
+    let p = sharedDerpMaps.get(url);
+    if (!p) {
+      p = Effect.runPromise(fetchDerpMapEffect(url));
+      p.catch(() => {
+        if (sharedDerpMaps.get(url) === p) sharedDerpMaps.delete(url);
+      });
+      sharedDerpMaps.set(url, p);
+    }
+    const map = await p;
+    derpMapCache = map;
+    return map;
+  }
+
+  async function rotatePairingCode(preferredRegionId?: number): Promise<string> {
     if (closed || !savedDerpMapURL) return pairingCode;
     const seq = ++pakeSeq;
     const prev = pakeDerp;
     pakeDerp = null;
+    pairingCode = "";
+    onPairingCodeChange?.("");
     pakePending.clear();
     pakeCiphers.clear();
     pakeFailures = 0;
     cancelReconnect("pake");
+    notifyPakeDerpState(false);
     if (prev) {
       try {
         prev.close();
       } catch {}
     }
     const map = await ensureDerpMap(savedDerpMapURL);
+    if (closed || seq !== pakeSeq) return pairingCode;
     const ids = sortedRegionIds(map);
     if (!ids.length) throw new Error("DERP map has no regions");
-    const nextCode = generatePairingCode(listenRegion?.RegionID, ids);
+    const nextCode = generatePairingCode(preferredRegionId ?? listenRegion?.RegionID ?? readCachedRegionId(), ids);
     const { regionId, rxKeyPair } = derivePairingRendezvous(nextCode, ids);
     const region = map.Regions?.[String(regionId)];
     if (!region) throw new Error(`Unknown relay region ${regionId}`);
@@ -916,6 +1157,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       onPeerGone: handlePeerGone,
       onClose: () => {
         if (!closed && seq === pakeSeq && pakeDerp === client) {
+          notifyPakeDerpState(false);
           scheduleReconnect("pake", 1500, () => reconnectPake(seq, region, rxKeyPair));
         }
       },
@@ -924,6 +1166,10 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     if (closed || seq !== pakeSeq) {
       client.close();
       return pairingCode;
+    }
+    if (!client.ready || client.closed) {
+      client.close();
+      throw new Error("Relay disconnected");
     }
     pairingCode = nextCode;
     pakeKeyPair = rxKeyPair;
@@ -943,6 +1189,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         onPeerGone: handlePeerGone,
         onClose: () => {
           if (!closed && seq === pakeSeq && pakeDerp === client) {
+            notifyPakeDerpState(false);
             scheduleReconnect("pake", 2500, () => reconnectPake(seq, region, rxKeyPair));
           }
         },
@@ -952,7 +1199,13 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         client.close();
         return;
       }
+      if (!client.ready || client.closed) {
+        client.close();
+        scheduleReconnect("pake", 2500, () => reconnectPake(seq, region, rxKeyPair));
+        return;
+      }
       pakeDerp = client;
+      notifyPakeDerpState(true);
     } catch {
       if (!closed && seq === pakeSeq) {
         scheduleReconnect("pake", 3000, () => reconnectPake(seq, region, rxKeyPair));
@@ -960,15 +1213,20 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     }
   }
 
+  function notifyPakeDerpState(online: boolean): void {
+    for (const s of sessions.values()) {
+      if (s.isDialer || !s.isPake || s.stream.closed || s.stream.usingDC) continue;
+      if (online && s.pakeSeq === pakeSeq) s.stream.kickDerpRetries();
+      reconcilePeerState(s.stream.peerNodeKey);
+    }
+  }
+
   function notifyListenerDerpState(online: boolean): void {
     for (const s of sessions.values()) {
-      if (s.isDialer || s.stream.closed || s.stream.usingDC) continue;
-      if (online) {
-        setPeerState(s.stream.peerNodeKey, { state: "derp" });
-        s.stream.kickDerpRetries();
-      } else {
-        setPeerState(s.stream.peerNodeKey, { state: "connecting", detail: "reconnecting relay" });
-      }
+      const onListen = (!s.isDialer && !s.isPake) || (s.isDialer && s.useListenDerp);
+      if (!onListen || s.stream.closed || s.stream.usingDC) continue;
+      if (online) s.stream.kickDerpRetries();
+      reconcilePeerState(s.stream.peerNodeKey);
     }
   }
 
@@ -1026,9 +1284,19 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         } catch {}
       }
     }
+    if (closed) {
+      try {
+        winner.client.close();
+      } catch {}
+      throw new Error("Engine closed");
+    }
     cancelReconnect("listener");
     listenRegion = winner.region;
     listenDerp = winner.client;
+    saveCachedRegionId(winner.region.RegionID);
+    if (!winner.client.ready || winner.client.closed) {
+      scheduleReconnect("listener", 400, () => reconnectListener(derpMapURL, winner.region, 0));
+    }
   }
 
   async function reconnectListener(derpMapURL: string, preferredRegion: DerpRegion, attempt = 0): Promise<void> {
@@ -1051,6 +1319,11 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         client.close();
         return;
       }
+      if (!client.ready || client.closed) {
+        client.close();
+        scheduleReconnect("listener", 400, () => reconnectListener(derpMapURL, preferredRegion, 0));
+        return;
+      }
       listenDerp = client;
       notifyListenerDerpState(true);
     } catch {
@@ -1061,16 +1334,20 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     }
   }
 
-  async function handleDialerSessionPacket(activeCipher: PeerCipher, pkt: Uint8Array): Promise<void> {
-    const plain = pkt[0] === GCM_PKT_TAG ? await activeCipher.openAsync(pkt) : activeCipher.open(pkt);
-    if (!plain || plain.length < 1 + SID_LEN) return;
+  async function handleDecryptedDialerPacket(session: SessionRecord, plain: Uint8Array): Promise<void> {
     const kind = plain[0];
-    const pktSid = toHex(plain.subarray(1, 1 + SID_LEN));
     const body = plain.subarray(1 + SID_LEN);
-    const session = sessions.get(pktSid);
-    if (!session) return;
     session.stream.clearPeerGoneTimer();
     if (kind === PKT_DATA) {
+      const hadPending = Boolean(session.stream.pc || session.stream.dc || session.onAnswerDeclined);
+      if (!session.stream.usingDC && hadPending) {
+        session.stream.fallbackToDerp(false);
+        if (session.dialRegionId !== undefined) {
+          ensureTxLanes(session, () => getSessionRelay(session)?.url || null);
+        }
+        session.onAnswerDeclined?.();
+        reconcilePeerState(session.stream.peerNodeKey);
+      }
       session.stream.pushDerpData(body);
       return;
     }
@@ -1088,12 +1365,14 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       else if (session.onAnswer) void session.onAnswer(sdp);
     } else if (msg.type === "derp-lanes") {
       // Sync dialer UI if listener already committed to DERP.
-      if (!session.stream.usingDC && session.stream.pc) {
-        session.stream.fallbackToDerp(false);
-        setPeerState(session.stream.peerNodeKey, { state: "derp" });
+      const hadPending = Boolean(session.stream.pc || session.stream.dc || session.onAnswerDeclined);
+      if (!session.stream.usingDC && hadPending) {
+        if (session.stream.pc || session.stream.dc) session.stream.fallbackToDerp(false);
+        session.onAnswerDeclined?.();
+        reconcilePeerState(session.stream.peerNodeKey);
       }
       if (session.dialRegionId !== undefined) {
-        ensureTxLanes(session, () => dialClients.get(session.dialRegionId!)?.url || null);
+        ensureTxLanes(session, () => getSessionRelay(session)?.url || null);
       }
       const peerHex = toHex(session.peerPub);
       registerLaneAliases(peerHex, msg.keys);
@@ -1116,6 +1395,15 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     }
   }
 
+  async function handleDialerSessionPacket(activeCipher: PeerCipher, pkt: Uint8Array): Promise<void> {
+    const plain = pkt[0] === GCM_PKT_TAG ? await activeCipher.openAsync(pkt) : activeCipher.open(pkt);
+    if (!plain || plain.length < 1 + SID_LEN) return;
+    const pktSid = toHex(plain.subarray(1, 1 + SID_LEN));
+    const session = sessions.get(pktSid);
+    if (!session) return;
+    await handleDecryptedDialerPacket(session, plain);
+  }
+
   function hasActiveSessionForRegion(regionId: number): boolean {
     for (const s of sessions.values()) {
       if (s.dialRegionId === regionId && !s.stream.closed) return true;
@@ -1126,12 +1414,8 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
   function notifyDialDerpState(regionId: number, online: boolean): void {
     for (const s of sessions.values()) {
       if (s.dialRegionId !== regionId || s.stream.closed || s.stream.usingDC) continue;
-      if (online) {
-        setPeerState(s.stream.peerNodeKey, { state: "derp" });
-        s.stream.kickDerpRetries();
-      } else {
-        setPeerState(s.stream.peerNodeKey, { state: "connecting", detail: "reconnecting relay" });
-      }
+      if (online) s.stream.kickDerpRetries();
+      reconcilePeerState(s.stream.peerNodeKey);
     }
   }
 
@@ -1151,6 +1435,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         next.close();
         return;
       }
+      if (!next.ready || next.closed) return;
       notifyDialDerpState(regionId, true);
     } catch {
       if (!closed && hasActiveSessionForRegion(regionId)) {
@@ -1197,16 +1482,47 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     regionId: number,
     derpMapURL: string,
     signal: AbortSignal | null = null,
+    targetPubHex?: string,
   ): Promise<DialDerpClient> {
     const existing = dialClients.get(regionId);
     if (existing?.ready && !existing.closed) return existing;
+    if (
+      listenDerp?.ready &&
+      !listenDerp.closed &&
+      listenRegion?.RegionID === regionId &&
+      targetPubHex !== listenKeyHex
+    ) {
+      return listenDialClient;
+    }
     const map = await ensureDerpMap(derpMapURL);
     const region = map?.Regions?.[String(regionId)];
     if (!region) throw new Error(`Unknown relay region ${regionId}`);
-    const kp = nacl.box.keyPair();
-    const client = makeDialClientInstance(regionId, region, kp);
+    const carry = existing && hasActiveSessionForRegion(regionId) ? existing : null;
+    const kp = carry ? carry.keyPair : nacl.box.keyPair();
+    const client = makeDialClientInstance(regionId, region, kp, carry);
     await client.connect(DERP_CONNECT_TIMEOUT_MS, signal);
+    if (closed) {
+      client.close();
+      throw new Error("Engine closed");
+    }
+    if (!client.ready || client.closed) {
+      client.close();
+      if (carry && hasActiveSessionForRegion(regionId) && !dialClients.get(regionId)?.ready) {
+        scheduleReconnect(`dial:${regionId}`, 400, () => reconnectDialClient(regionId, region, carry, 0));
+      }
+      throw new Error("Relay disconnected");
+    }
+    const current = dialClients.get(regionId);
+    if (current?.ready && !current.closed && current !== client) {
+      client.close();
+      return current;
+    }
+    if (current && current !== client) {
+      current.close();
+    }
+    cancelReconnect(`dial:${regionId}`);
     dialClients.set(regionId, client);
+    if (carry) notifyDialDerpState(regionId, true);
     return client;
   }
 
@@ -1214,6 +1530,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
     client: DialDerpClient,
     code: string,
     rxPub: Uint8Array,
+    onConfirmed?: (err: PairingError) => void,
   ): Effect.Effect<{ targetPub: Uint8Array; cipher: PeerCipher }, PairingError> {
     const existing = client.pairedCodes.get(code);
     if (existing) return Effect.succeed(existing);
@@ -1230,6 +1547,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       const senderState = cpaceStartSender(code, pakeSid);
       let cipher: PeerCipher | null = null;
       let done = false;
+      let okSettled = false;
 
       const cleanup = () => {
         clearTimeout(timer);
@@ -1238,24 +1556,38 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       };
 
       const fail = (err: unknown) => {
-        if (done) return;
+        const pairingErr =
+          err instanceof PairingError
+            ? err
+            : new PairingError({
+                message: err instanceof Error ? err.message : String(err),
+                cause: err,
+              });
+        if (done) {
+          if (!okSettled) {
+            okSettled = true;
+            cleanup();
+            if (cipher && client.ciphers.get(targetKey) === cipher) {
+              client.ciphers.delete(targetKey);
+            }
+            client.pairedCodes.delete(code);
+            onConfirmed?.(pairingErr);
+          }
+          return;
+        }
         done = true;
         cleanup();
-        resume(
-          Effect.fail(
-            err instanceof PairingError
-              ? err
-              : new PairingError({
-                  message: err instanceof Error ? err.message : String(err),
-                  cause: err,
-                }),
-          ),
-        );
+        resume(Effect.fail(pairingErr));
       };
 
       const onAbort = () => fail(new PairingError({ message: "Aborted", cause: signal.reason }));
       const timer = setTimeout(() => {
-        fail(new PairingError({ message: "Pairing timed out — check the code and confirm the receiver tab is open." }));
+        if (!done) {
+          fail(new PairingError({ message: "Pairing timed out — check the code and confirm the receiver tab is open." }));
+        } else {
+          okSettled = true;
+          cleanup();
+        }
       }, PAKE_TIMEOUT_MS);
 
       signal.addEventListener("abort", onAbort, { once: true });
@@ -1281,15 +1613,24 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
             client.sendPacket(rxPub, concatBytes(new Uint8Array([PKT_PAKE_CONFIRM]), pakeSid, finished.confirmS));
           } catch (err) {
             fail(err);
+            return;
           }
-        } else if (type === PKT_PAKE_OK) {
-          if (done || !cipher) return;
+          // Pipeline open/offer right behind PKT_PAKE_CONFIRM instead of waiting an extra RTT for PKT_PAKE_OK.
+          // Receiver populates pakeCiphers synchronously upon verifying confirmS on the same ordered socket.
           done = true;
-          cleanup();
+          signal.removeEventListener("abort", onAbort);
           client.ciphers.set(targetKey, cipher);
+          resume(Effect.succeed({ targetPub: rxPub, cipher }));
+        } else if (type === PKT_PAKE_OK) {
+          if (okSettled || !cipher) return;
+          okSettled = true;
+          cleanup();
           const entry = { targetPub: rxPub, cipher };
           client.pairedCodes.set(code, entry);
-          resume(Effect.succeed(entry));
+          if (!done) {
+            done = true;
+            resume(Effect.succeed(entry));
+          }
         } else if (type === PKT_PAKE_ERR) {
           fail(new PairingError({ message: "Pairing rejected — check the code and try again." }));
         }
@@ -1318,6 +1659,7 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       return Effect.sync(() => {
         if (!done) {
           done = true;
+          okSettled = true;
           cleanup();
         }
       });
@@ -1339,10 +1681,16 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
 
     async listenWithIdentity(derpMapURL: string): Promise<ListenerInfo> {
       savedDerpMapURL = derpMapURL;
+      const cachedRegionId = readCachedRegionId();
+      if (cachedRegionId) {
+        // Warm short-code CPace rendezvous in parallel with listenDerp using cached fastest region.
+        void rotatePairingCodeInBackground(0, cachedRegionId);
+      }
       await connectListenDerp(derpMapURL);
       listenAddress = encodeAddress(listenRegion!.RegionID, listenKeyPair.publicKey, listenPsk);
-      // Start short-code CPace rendezvous in background so initial boot stays instant.
-      void rotatePairingCode().catch(() => {});
+      if (!cachedRegionId) {
+        void rotatePairingCodeInBackground(0, listenRegion!.RegionID);
+      }
       return {
         address: listenAddress,
         nodeKey: `js:${toHex(listenKeyPair.publicKey)}`,
@@ -1368,9 +1716,47 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       };
     },
 
-    async dial(address: string, derpMapURL: string, { signal } = {}): Promise<StreamConn> {
+    async dial(address: string, derpMapURL: string, { signal, onStage } = {}): Promise<StreamConn> {
       if (closed) throw new Error("Engine is closed");
       if (signal?.aborted) throw signal.reason || new Error("Aborted");
+
+      const tryWebRTC = webRTCEnabled && typeof RTCPeerConnection === "function";
+      // Start WebRTC SDP/ICE prep in parallel with DERP connect / CPace handshake.
+      let earlyPc: RTCPeerConnection | null = null;
+      let earlyDc: RTCDataChannel | null = null;
+      const earlyLocalCandidates: RTCIceCandidateInit[] = [];
+      let earlyOfferPromise: Promise<RTCSessionDescriptionInit | null> | null = null;
+      let onEarlyCandidate: ((c: RTCIceCandidateInit) => void) | null = null;
+      const cleanupEarlyPc = () => {
+        if (!earlyPc) return;
+        try {
+          earlyPc.onicecandidate = null;
+          earlyDc?.close();
+          earlyPc.close();
+        } catch {}
+        earlyPc = null;
+        earlyDc = null;
+      };
+      if (tryWebRTC) {
+        try {
+          earlyPc = new RTCPeerConnection(makeIceConfig());
+          earlyDc = earlyPc.createDataChannel("catdrop", { ordered: true });
+          const pcRef = earlyPc;
+          pcRef.onicecandidate = (event) => {
+            if (!event.candidate) return;
+            const json = event.candidate.toJSON();
+            if (onEarlyCandidate) onEarlyCandidate(json);
+            else earlyLocalCandidates.push(json);
+          };
+          earlyOfferPromise = pcRef
+            .createOffer()
+            .then((offer) => pcRef.setLocalDescription(offer))
+            .then(() => (pcRef.localDescription ? pcRef.localDescription.toJSON() : null))
+            .catch(() => null);
+        } catch {
+          cleanupEarlyPc();
+        }
+      }
 
       let client: DialDerpClient;
       let dialRegionId: number;
@@ -1378,38 +1764,53 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       let targetKey: string;
       let cipher: PeerCipher;
       let pairedCode: string | null = null;
+      let activeStreamRef: StreamConn | null = null;
 
-      if (isPairingCode(address)) {
-        const code = normalizePairingCode(address);
-        pairedCode = code;
-        const map = await ensureDerpMap(derpMapURL);
-        const ids = sortedRegionIds(map);
-        const { regionId, rxKeyPair } = derivePairingRendezvous(code, ids);
-        dialRegionId = regionId;
-        client = await getDialClient(regionId, derpMapURL, signal ?? null);
-        if (signal?.aborted) throw signal.reason || new Error("Aborted");
-        const paired = await Effect.runPromise(
-          pairWithCodeEffect(client, code, rxKeyPair.publicKey),
-          signal ? { signal } : undefined,
-        );
-        targetPub = paired.targetPub;
-        targetKey = toHex(targetPub);
-        cipher = paired.cipher;
-      } else {
-        const target = parseAddress(address);
-        dialRegionId = target.regionId;
-        client = await getDialClient(target.regionId, derpMapURL, signal ?? null);
-        if (signal?.aborted) throw signal.reason || new Error("Aborted");
-        targetPub = target.pubKey;
-        targetKey = target.pubKeyHex;
-        let existingCipher = client.ciphers.get(targetKey);
-        if (!existingCipher) {
-          const sendKey = deriveStreamKey(nacl, target.psk, client.keyPair.publicKey, target.pubKey, "s2r");
-          const recvKey = deriveStreamKey(nacl, target.psk, target.pubKey, client.keyPair.publicKey, "r2s");
-          existingCipher = new PeerCipher(sendKey, recvKey);
-          client.ciphers.set(targetKey, existingCipher);
+      try {
+        if (isPairingCode(address)) {
+          const code = normalizePairingCode(address);
+          pairedCode = code;
+          const map = await ensureDerpMap(derpMapURL);
+          const ids = sortedRegionIds(map);
+          const { regionId, rxKeyPair } = derivePairingRendezvous(code, ids);
+          dialRegionId = regionId;
+          if (!listenDerp?.ready || listenRegion?.RegionID !== regionId) {
+            onStage?.("Connecting to relay…");
+          }
+          client = await getDialClient(regionId, derpMapURL, signal ?? null, toHex(rxKeyPair.publicKey));
+          if (signal?.aborted) throw signal.reason || new Error("Aborted");
+          onStage?.("Verifying code…");
+          const paired = await Effect.runPromise(
+            pairWithCodeEffect(client, code, rxKeyPair.publicKey, (err) => {
+              if (activeStreamRef && !activeStreamRef.closed) activeStreamRef.fail(err);
+            }),
+            signal ? { signal } : undefined,
+          );
+          targetPub = paired.targetPub;
+          targetKey = toHex(targetPub);
+          cipher = paired.cipher;
+        } else {
+          const target = parseAddress(address);
+          dialRegionId = target.regionId;
+          if (!listenDerp?.ready || listenRegion?.RegionID !== target.regionId) {
+            onStage?.("Connecting to relay…");
+          }
+          client = await getDialClient(target.regionId, derpMapURL, signal ?? null, target.pubKeyHex);
+          if (signal?.aborted) throw signal.reason || new Error("Aborted");
+          targetPub = target.pubKey;
+          targetKey = target.pubKeyHex;
+          let existingCipher = client.ciphers.get(targetKey);
+          if (!existingCipher) {
+            const sendKey = deriveStreamKey(nacl, target.psk, client.keyPair.publicKey, target.pubKey, "s2r");
+            const recvKey = deriveStreamKey(nacl, target.psk, target.pubKey, client.keyPair.publicKey, "r2s");
+            existingCipher = new PeerCipher(sendKey, recvKey);
+            client.ciphers.set(targetKey, existingCipher);
+          }
+          cipher = existingCipher;
         }
-        cipher = existingCipher;
+      } catch (err) {
+        cleanupEarlyPc();
+        throw err;
       }
 
       const sidBytes = nacl.randomBytes(SID_LEN);
@@ -1418,14 +1819,16 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       const pendingCandidates: RTCIceCandidateInit[] = [];
       let answerDeclined: (() => void) | null = null;
 
+      const useListenDerp = client === listenDialClient;
+      const getActiveRelay = () => (useListenDerp ? listenDerp : dialClients.get(dialRegionId));
       const txLanes = makeTxLanes();
       let session: SessionRecord | null = null;
       const sendCtrl = (ctrl: Record<string, unknown>) => {
-        const active = dialClients.get(dialRegionId);
+        const active = getActiveRelay();
         if (active?.ready) sendEncrypted(active, targetPub, cipher, encodeCtrl(sidBytes, ctrl));
       };
       const sendData = (seq: number, chunk: Uint8Array) => {
-        const primary = dialClients.get(dialRegionId);
+        const primary = getActiveRelay();
         const active = pickTxClient(primary, txLanes);
         if (active?.ready) {
           sendEncryptedData(active, targetPub, cipher, encodeData(sidBytes, seq, chunk), txLanes, primary);
@@ -1439,20 +1842,21 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         onData: sendData,
         getDerpWindow: () => getTxWindow(txLanes),
         onEnsureDerpLanes: () => {
-          if (session) ensureTxLanes(session, () => dialClients.get(dialRegionId)?.url || null);
+          if (session) ensureTxLanes(session, () => getActiveRelay()?.url || null);
         },
         onClose: () => {
           closeTxLanes(txLanes);
           sessions.delete(sid);
           removeLaneAliasesFor(targetKey, sid);
           if (pairedCode) {
-            const activeClient = dialClients.get(dialRegionId) || client;
+            const activeClient = useListenDerp ? listenDialClient : dialClients.get(dialRegionId) || client;
             activeClient?.pairedCodes?.delete(pairedCode);
             client?.pairedCodes?.delete(pairedCode);
           }
           removePeerIfIdle(peerNodeKey);
         },
       });
+      activeStreamRef = stream;
 
       session = {
         stream,
@@ -1460,9 +1864,11 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         peerPub: targetPub,
         pendingCandidates,
         isDialer: true,
+        useListenDerp,
         dialRegionId,
         sendCtrl,
         txLanes,
+        onAnswerDeclined: tryWebRTC ? () => answerDeclined?.() : null,
       };
       sessions.set(sid, session);
 
@@ -1472,13 +1878,15 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
         });
       }
 
-      const tryWebRTC = webRTCEnabled && typeof RTCPeerConnection === "function";
-      setPeerState(peerNodeKey, { state: tryWebRTC ? "connecting" : "derp" });
+      reconcilePeerState(peerNodeKey);
 
       // Eagerly initialize AES-256-GCM so DERP packets avoid pure-JS NaCl right away.
       void cipher.initGcm();
       if (!tryWebRTC) {
-        ensureTxLanes(session, () => dialClients.get(dialRegionId)?.url || null);
+        onStage?.("Connecting via relay…");
+        ensureTxLanes(session, () => getActiveRelay()?.url || null);
+      } else {
+        onStage?.("Opening direct P2P…");
       }
 
       sendCtrl({
@@ -1493,11 +1901,13 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
             if (settled) return;
             settled = true;
             clearTimeout(waitTimer);
+            if (session) session.onAnswerDeclined = null;
             if (!stream.closed && !stream.usingDC && state) {
               // Lock this stream to DERP and immediately pre-warm TX lanes + AES-GCM.
+              onStage?.("Connecting via relay…");
               stream.fallbackToDerp(false);
-              setPeerState(peerNodeKey, { state });
-              if (session) ensureTxLanes(session, () => dialClients.get(dialRegionId)?.url || null);
+              reconcilePeerState(peerNodeKey);
+              if (session) ensureTxLanes(session, () => getActiveRelay()?.url || null);
             }
             resolve();
           };
@@ -1505,27 +1915,37 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
 
           answerDeclined = () => finish("derp");
           if (!sessions.has(sid)) {
+            cleanupEarlyPc();
             finish("derp");
             return;
           }
 
-          const pc = new RTCPeerConnection(makeIceConfig());
+          const pc = earlyPc || new RTCPeerConnection(makeIceConfig());
+          const dc = earlyDc || pc.createDataChannel("catdrop", { ordered: true });
+          const offerP =
+            earlyOfferPromise ||
+            pc
+              .createOffer()
+              .then((offer) => pc.setLocalDescription(offer))
+              .then(() => (pc.localDescription ? pc.localDescription.toJSON() : null))
+              .catch(() => null);
+          earlyPc = null;
+          earlyDc = null;
+          earlyOfferPromise = null;
+
           stream.pc = pc;
-          const dc = pc.createDataChannel("catdrop", { ordered: true });
           stream.attachDataChannel(dc, () => {
             startStatsLoop(stream, pc);
             finish();
           });
 
-          pc.onicecandidate = (event) => {
-            if (!event.candidate || stream.closed) return;
+          const emitCandidate = (candidate: RTCIceCandidateInit) => {
+            if (stream.closed) return;
             try {
-              sendCtrl({
-                type: "ice",
-                candidate: event.candidate.toJSON(),
-              });
+              sendCtrl({ type: "ice", candidate });
             } catch {}
           };
+          onEarlyCandidate = emitCandidate;
           watchPeerConnection(
             stream,
             pc,
@@ -1563,19 +1983,15 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
             }
           };
 
-          pc.createOffer()
-            .then((offer) => pc.setLocalDescription(offer))
-            .then(() => {
-              if (stream.closed || !pc.localDescription) {
-                finish();
-                return;
-              }
-              sendCtrl({
-                type: "offer",
-                sdp: pc.localDescription.toJSON(),
-              });
-            })
-            .catch(() => finish("derp"));
+          void offerP.then((sdp) => {
+            if (stream.closed || !sdp) {
+              if (!stream.closed && !sdp) finish("derp");
+              return;
+            }
+            sendCtrl({ type: "offer", sdp });
+            for (const c of earlyLocalCandidates) emitCandidate(c);
+            earlyLocalCandidates.length = 0;
+          });
         });
       }
 
@@ -1608,6 +2024,10 @@ export async function createJsEngine(callbacks: EngineCallbacks = {}): Promise<T
       pakeDerp = null;
       pakePending.clear();
       pakeCiphers.clear();
+      listenDialPacketHandlers.clear();
+      listenDialCiphers.clear();
+      listenDialPairedCodes.clear();
+      listenDialPakeWaiters.clear();
       for (const client of dialClients.values()) {
         try {
           client.close();

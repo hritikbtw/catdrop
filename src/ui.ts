@@ -48,6 +48,10 @@ export function getUiRefs() {
     alert: el<HTMLDivElement>("alert"),
     alertText: el<HTMLSpanElement>("alert-text"),
     alertClose: el<HTMLButtonElement>("alert-close"),
+    resumeBanner: el<HTMLDivElement>("resume-banner"),
+    resumeBannerText: el<HTMLSpanElement>("resume-banner-text"),
+    resumeSessionBtn: el<HTMLButtonElement>("resume-session-btn"),
+    dismissResumeBtn: el<HTMLButtonElement>("dismiss-resume-btn"),
     engineNotice: el<HTMLDivElement>("engine-notice"),
     engineNoticeText: el<HTMLSpanElement>("engine-notice-text"),
     addressArea: el<HTMLDivElement>("address-area"),
@@ -61,6 +65,8 @@ export function getUiRefs() {
     copyNote: el<HTMLSpanElement>("copy-note"),
     qrCode: el<HTMLDivElement>("qr-code"),
     peerInput: el<HTMLInputElement>("peer-input"),
+    connectProgress: el<HTMLDivElement>("connect-progress"),
+    connectStage: el<HTMLSpanElement>("connect-stage"),
     connectBtn: el<HTMLButtonElement>("connect-btn"),
     scanBtn: el<HTMLButtonElement>("scan-btn"),
     scanDialog: el<HTMLDialogElement>("scan-dialog"),
@@ -95,6 +101,10 @@ export function getUiRefs() {
     engineFootnote: el<HTMLSpanElement>("engine-footnote"),
     webrtcToggle: el<HTMLInputElement>("webrtc-toggle"),
     webrtcNote: el<HTMLSpanElement>("webrtc-note"),
+    lanIpRow: el<HTMLDivElement>("lan-ip-row"),
+    lanIpBtn: el<HTMLButtonElement>("lan-ip-btn"),
+    lanIpStatus: el<HTMLSpanElement>("lan-ip-status"),
+    lanIpNote: el<HTMLSpanElement>("lan-ip-note"),
     savePickerRow: el<HTMLLabelElement>("save-picker-row"),
     savePickerToggle: el<HTMLInputElement>("save-picker-toggle"),
     detailPeer: el<HTMLElement>("detail-peer"),
@@ -109,6 +119,7 @@ export function getUiRefs() {
     settingsQrCode: el<HTMLDivElement>("settings-qr-code"),
     settingsCopyLink: el<HTMLButtonElement>("settings-copy-link"),
     settingsCopyAddr: el<HTMLButtonElement>("settings-copy-addr"),
+    settingsCopyNote: el<HTMLSpanElement>("settings-copy-note"),
   };
 }
 

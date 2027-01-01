@@ -1,5 +1,5 @@
 import { Effect, Fiber } from "effect";
-import { createJsEngine, isJsAddress, isPairingCode, normalizePairingCode } from "./js-engine";
+import { createJsEngine, isJsAddress, isPairingCode, normalizePairingCode, primeDerpMap } from "./js-engine";
 import { cleanupItemStorage, opfsCreatePart, opfsRemovePart, opfsSweepOrphansEffect } from "./opfs";
 import {
   constantTimeEqual,
@@ -68,6 +68,7 @@ const DERP_MAP_URL = new URL("./derpmap.json", location.href).href;
 const derpMapPromise: Promise<DerpMap | null> = fetch(DERP_MAP_URL)
   .then((r) => (r.ok ? (r.json() as Promise<DerpMap>) : null))
   .catch(() => null);
+primeDerpMap(DERP_MAP_URL, derpMapPromise);
 
 const { parseInviteInput, normalizeAddress, detectAddressEngine } = createAddressHelpers(
   isPairingCode,
@@ -103,6 +104,7 @@ type AppState =
       readonly priorEnded: boolean;
       readonly silent: boolean;
       readonly retry: Fiber.Fiber<void, never> | null;
+      readonly stage?: string;
     }
   | { readonly _tag: "paired"; readonly session: PairedSession }
   | {
@@ -129,15 +131,104 @@ let bootSeq = 0;
 const hasSavePicker = typeof globalThis.showSaveFilePicker === "function";
 ui.savePickerRow.hidden = !hasSavePicker;
 let savePickerEnabled = false;
+const hasGetUserMedia = typeof navigator.mediaDevices?.getUserMedia === "function";
+let lanIpGranted = false;
+let lanIpBusy = false;
 let webRTCEnabled = ui.webrtcToggle.checked;
+
+function syncLanIpRow(state?: "granted" | "denied" | "prompt", errorNote?: string): void {
+  ui.lanIpRow.hidden = !hasGetUserMedia || !webRTCEnabled;
+  if (!hasGetUserMedia) return;
+  if (state === "granted") {
+    lanIpGranted = true;
+    ui.lanIpBtn.hidden = true;
+    ui.lanIpStatus.hidden = false;
+    ui.lanIpNote.textContent = getSession()
+      ? "Allowed in browser settings (manage/revoke there). Reconnect to use LAN IPs."
+      : "Allowed in browser settings (manage/revoke there). Never recorded.";
+    return;
+  }
+  lanIpGranted = false;
+  ui.lanIpBtn.hidden = false;
+  ui.lanIpBtn.disabled = lanIpBusy;
+  ui.lanIpBtn.textContent = lanIpBusy ? "Requesting…" : "Allow";
+  ui.lanIpStatus.hidden = true;
+  if (errorNote) {
+    ui.lanIpNote.textContent = errorNote;
+  } else if (state === "denied") {
+    ui.lanIpNote.textContent = "Blocked in browser settings. Allow mic or camera to unmask LAN IPs.";
+  } else {
+    ui.lanIpNote.textContent = "Requests mic + camera once to unmask local Wi-Fi/hotspot IPs; never recorded.";
+  }
+}
+
+async function queryLanIpPermission(): Promise<void> {
+  syncLanIpRow();
+  if (!hasGetUserMedia || typeof navigator.permissions?.query !== "function") return;
+  const check = async (name: "microphone" | "camera"): Promise<PermissionState | null> => {
+    try {
+      const status = await navigator.permissions.query({ name: name as PermissionName });
+      status.onchange = () => {
+        void queryLanIpPermission();
+      };
+      return status.state;
+    } catch {
+      return null;
+    }
+  };
+  const [mic, cam] = await Promise.all([check("microphone"), check("camera")]);
+  if (mic === "granted" || cam === "granted") syncLanIpRow("granted");
+  else if (mic === "denied" && cam === "denied") syncLanIpRow("denied");
+  else syncLanIpRow("prompt");
+}
+
+async function requestLanIpPermission(): Promise<void> {
+  if (!hasGetUserMedia || lanIpGranted || lanIpBusy) return;
+  lanIpBusy = true;
+  syncLanIpRow("prompt");
+  const attempts: MediaStreamConstraints[] = [{ audio: true, video: true }, { audio: true }, { video: true }];
+  let granted = false;
+  let lastErr: unknown = null;
+  try {
+    for (const constraints of attempts) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        for (const track of stream.getTracks()) track.stop();
+        granted = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const name = (err as { name?: string })?.name;
+        if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") break;
+      }
+    }
+  } finally {
+    lanIpBusy = false;
+  }
+  if (granted) {
+    syncLanIpRow("granted");
+    return;
+  }
+  const errName = (lastErr as { name?: string })?.name;
+  if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+    syncLanIpRow("denied");
+  } else if (errName === "NotFoundError") {
+    syncLanIpRow("prompt", "No mic or camera detected on this device.");
+  } else {
+    syncLanIpRow("prompt", "Could not enable LAN IP access.");
+  }
+}
+
+void queryLanIpPermission();
 let nextFileIdCounter = 1 + (crypto.getRandomValues(new Uint32Array(1))[0] & 0x3fffffff);
 let nextMsgIdCounter = 1;
 let dragDepth = 0;
 let pendingAutoConnect: string | null = null;
 
-const AUTO_RECONNECT_DELAYS_MS = [1000, 2000, 3000, 5000, 8000, 10_000, 10_000, 10_000];
+const AUTO_RECONNECT_DELAYS_MS = [2000, 4000, 8000, 16_000];
 const AUTO_RECONNECT_FOLLOWER_STAGGER_MS = 2500;
 const AUTO_RECONNECT_DIAL_TIMEOUT_MS = 12_000;
+let pendingSavedSession: ReturnType<typeof loadPersistedSession> = null;
 
 function getSession(): PairedSession | null {
   return appState._tag === "paired" ? appState.session : null;
@@ -153,6 +244,10 @@ function isConnecting(): boolean {
 
 function isClosing(): boolean {
   return appState._tag === "closing";
+}
+
+function isFatal(): boolean {
+  return appState._tag === "fatal";
 }
 
 function getRetryFiber(): Fiber.Fiber<void, never> | null {
@@ -258,15 +353,16 @@ function renderTransport(): void {
       ui.detailTransport.textContent = "Stopped after error";
       return;
     case "booting":
-      setPath("loading", "Connecting…", appState.mode === "wasm" ? "Loading WASM" : "Starting relay");
+      setPath("loading", appState.mode === "wasm" ? "Loading…" : "Starting…", appState.mode === "wasm" ? "Loading WASM" : "");
       updateDisconnectButton("connecting", "Connecting…");
       ui.detailTransport.textContent = "Loading…";
       return;
     case "connecting": {
       const label = appState.priorEnded ? "Reconnecting…" : "Connecting…";
-      setPath("connecting", label, "Handshaking");
+      const stage = appState.stage || "Handshaking…";
+      setPath("connecting", label, stage);
       updateDisconnectButton("connecting", label);
-      ui.detailTransport.textContent = appState.priorEnded ? "Reconnecting…" : "Pairing…";
+      ui.detailTransport.textContent = stage;
       return;
     }
     case "disconnected":
@@ -277,13 +373,13 @@ function renderTransport(): void {
     case "ready":
     case "closing":
       if (!runtime || !listener) {
-        setPath("loading", "Connecting…", engineMode === "wasm" ? "Loading WASM" : "Starting relay");
+        setPath("loading", engineMode === "wasm" ? "Loading…" : "Starting…", engineMode === "wasm" ? "Loading WASM" : "");
         updateDisconnectButton("connecting", "Connecting…");
         ui.detailTransport.textContent = "Loading…";
       } else {
         setPath("idle", "Ready", "Not paired");
         updateDisconnectButton("idle", "");
-        ui.detailTransport.textContent = webRTCEnabled ? "WebRTC (STUN, DERP fallback)" : "DERP relay only";
+        ui.detailTransport.textContent = webRTCEnabled ? "WebRTC (DERP fallback)" : "DERP relay";
       }
       return;
     case "paired": {
@@ -357,8 +453,9 @@ function updateEngineUI(): void {
   const isWasm = engineMode === "wasm";
   ui.engineJsBtn.setAttribute("aria-pressed", String(!isWasm));
   ui.engineWasmBtn.setAttribute("aria-pressed", String(isWasm));
-  ui.engineJsBtn.disabled = isConnecting() || Boolean(getSession());
-  ui.engineWasmBtn.disabled = isConnecting() || Boolean(getSession());
+  const locked = isConnecting() || Boolean(getSession()) || isSessionEnded();
+  ui.engineJsBtn.disabled = locked;
+  ui.engineWasmBtn.disabled = locked;
   ui.engineDesc.textContent = isWasm
     ? "Tailcat CLI interop (~6.1 MB)"
     : "Browser-to-browser (default)";
@@ -369,16 +466,20 @@ function updateEngineUI(): void {
 
 function updateConnectButton(): void {
   const hasValue = Boolean(ui.peerInput.value.trim());
-  if (isConnecting()) {
+  const dialing = isConnecting();
+  if (dialing) {
     ui.connectBtn.disabled = false;
     ui.connectBtn.textContent = "Cancel";
     ui.connectBtn.classList.remove("btn-primary");
+    ui.connectProgress.hidden = false;
+    ui.connectStage.textContent = (appState._tag === "connecting" && appState.stage) || "Connecting…";
   } else {
     ui.connectBtn.disabled = Boolean(getSession() || !hasValue);
     ui.connectBtn.textContent = "Connect";
     ui.connectBtn.classList.add("btn-primary");
+    ui.connectProgress.hidden = true;
   }
-  ui.peerInput.disabled = Boolean(isConnecting() || getSession());
+  ui.peerInput.disabled = Boolean(dialing || getSession());
 }
 
 function syncView(): void {
@@ -392,6 +493,11 @@ function syncView(): void {
   ui.shell.classList.toggle("in-session", showSession);
   ui.pairView.hidden = showSession;
   ui.sessionView.hidden = !showSession;
+  ui.resumeBanner.hidden = showSession || dialing || !pendingSavedSession;
+  if (!showSession && pendingSavedSession) {
+    const n = pendingSavedSession.messages.length;
+    ui.resumeBannerText.textContent = `Previous chat · ${n} ${n === 1 ? "message" : "messages"}`;
+  }
   const canQueue = !paired && ended && Boolean(lastPeerAddress);
   ui.disconnectBtn.hidden = !paired;
   ui.chatComposer.hidden = !paired && !canQueue;
@@ -405,7 +511,7 @@ function syncView(): void {
   if (reconnectSpan) {
     reconnectSpan.textContent = dialing ? "Reconnecting…" : "Reconnect now";
   }
-  ui.cancelReconnectBtn.hidden = !ended || paired || !getRetryFiber();
+  ui.cancelReconnectBtn.hidden = !ended || paired || (!getRetryFiber() && !dialing);
   if (!paired) {
     ui.dropOverlay.hidden = true;
     dragDepth = 0;
@@ -424,13 +530,12 @@ function syncView(): void {
 function cancelConnect(): void {
   if (appState._tag !== "connecting") return;
   const { abort, priorEnded, retry } = appState;
+  outgoingResumeToken = "";
   appState = priorEnded
     ? { _tag: "disconnected", reason: "Connection lost.", clean: true, retry: null }
     : { _tag: "ready" };
   if (retry) Effect.runFork(Fiber.interrupt(retry));
-  updateConnectButton();
-  updateEngineUI();
-  renderTransport();
+  syncView();
   abort.abort(new DOMException("Cancelled", "AbortError"));
 }
 
@@ -750,6 +855,9 @@ function updateTextMessage(item: TextItem): void {
     if (refs.errLabel) refs.errLabel.textContent = item.error ? `Not sent · ${item.error}` : "Not sent";
   }
   updateTransferCounts();
+  if (item.state === "sent" || item.state === "error" || item.state === "queued") {
+    persistSessionNow();
+  }
 }
 
 function addTransferRow(item: TransferItem): void {
@@ -991,6 +1099,12 @@ function syncTimelineGrouping(): void {
   }
 }
 
+function closePreviewFor(item: TransferItem): void {
+  if (previewCurrentItem === item && ui.previewDialog.open) {
+    ui.previewDialog.close();
+  }
+}
+
 function discardPendingReconnect(): void {
   const snap = pendingReconnect;
   if (!snap) return;
@@ -1000,6 +1114,7 @@ function discardPendingReconnect(): void {
     if (t.kind === "file") {
       cleanupItemStorage(t);
       revokeItemUrls(t);
+      closePreviewFor(t);
     }
   }
 }
@@ -1047,10 +1162,12 @@ function persistSessionNow(): void {
 function resetTimeline(): void {
   discardPendingReconnect();
   clearPersistedSession();
+  pendingSavedSession = null;
   for (const t of timeline) {
     if (t.kind === "file") {
       cleanupItemStorage(t);
       revokeItemUrls(t);
+      closePreviewFor(t);
     }
   }
   timeline.length = 0;
@@ -1071,6 +1188,7 @@ function clearFinishedTransfers(): void {
       if (t.kind === "file") {
         cleanupItemStorage(t);
         revokeItemUrls(t);
+        closePreviewFor(t);
       }
       t.refs?.root?.remove();
       timeline.splice(i, 1);
@@ -1111,8 +1229,10 @@ async function acceptIncomingFile(item: IncomingTransfer): Promise<"ok" | "abort
       target = { _tag: "picker", handle: saveHandle, writable };
     } catch (err) {
       if ((err as { name?: string })?.name === "AbortError") {
-        item.state = "waiting";
-        updateTransferItem(item);
+        if (item.state === "choosing") {
+          item.state = "waiting";
+          updateTransferItem(item);
+        }
         return "aborted";
       }
       target = { _tag: "memory", chunks: [] };
@@ -1171,6 +1291,7 @@ async function rejectIncomingFile(item: IncomingTransfer): Promise<void> {
   if (!sess || item.state !== "waiting") return;
   sess.incoming.delete(item.fileId);
   revokeItemUrls(item);
+  closePreviewFor(item);
   item.refs?.root?.remove();
   const idx = timeline.indexOf(item);
   if (idx >= 0) timeline.splice(idx, 1);
@@ -1217,12 +1338,14 @@ function startAutoReconnect(immediate = false): void {
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
         setDisconnectedLabel("Offline · waiting to reconnect…");
         syncView();
+        yield* Effect.sleep(2000);
+        i -= 1;
         continue;
       }
       if (!isConnecting()) {
         setDisconnectedLabel("Reconnecting…");
         syncView();
-        yield* Effect.promise(() => connectToPeer(lastPeerAddress, { silent: true }));
+        yield* Effect.promise(() => connectToPeer(lastPeerAddress, { silent: true, isReconnect: true }));
       }
       if (appState._tag !== "disconnected" || appState.clean) return;
     }
@@ -1313,13 +1436,24 @@ const sessionHost = {
   },
 };
 
-function attachSession(conn: TransportConn, reader: StreamReader, { isReconnect = false } = {}): void {
+function attachSession(
+  conn: TransportConn,
+  reader: StreamReader,
+  { isReconnect = false, selfAbort }: { isReconnect?: boolean; selfAbort?: AbortController } = {},
+): void {
   const active = getSession();
   if (active && !active.closed) {
     void conn.close().catch(() => {});
     return;
   }
   clearAlert();
+  if (!selfAbort) {
+    outgoingResumeToken = "";
+    pendingAutoConnect = null;
+  }
+  if (appState._tag === "connecting" && appState.abort !== selfAbort) {
+    appState.abort.abort(new DOMException("Superseded by incoming connection", "AbortError"));
+  }
   stopAutoReconnect();
   discardPendingReconnect();
   const ended = isSessionEnded();
@@ -1426,9 +1560,17 @@ async function handleIncomingConnection(conn: TransportConn): Promise<void> {
     await conn.close().catch(() => {});
     return;
   }
+  if (isClosing() || isFatal()) {
+    await conn.close().catch(() => {});
+    return;
+  }
   try {
     await conn.write(MAGIC);
   } catch {
+    await conn.close().catch(() => {});
+    return;
+  }
+  if (isClosing() || isFatal()) {
     await conn.close().catch(() => {});
     return;
   }
@@ -1440,17 +1582,24 @@ async function handleIncomingConnection(conn: TransportConn): Promise<void> {
       await conn.close().catch(() => {});
       return;
     }
+    const expectedSession = appState.session;
     const hello = await waitForResumeHello(conn, reader);
     if (!hello || !constantTimeEqual(hello.resume, sessionResumeToken)) {
       await conn.close().catch(() => {});
       return;
     }
-    const oldSession = appState.session;
+    if (isClosing() || appState._tag !== "paired" || appState.session !== expectedSession) {
+      await conn.close().catch(() => {});
+      return;
+    }
+    const oldSession = expectedSession;
     appState = { _tag: "ready" };
     oldSession.destroy(null, null, "replaced", true);
     if (hello.addr) lastPeerAddress = hello.addr;
     if (hello.nodeKey) lastPeerNodeKey = hello.nodeKey;
     if (conn.peerNodeKey) lastPeerConnKey = conn.peerNodeKey;
+    outgoingResumeToken = "";
+    pendingAutoConnect = null;
     const nextSession = new PairedSession(conn, reader, sessionHost);
     appState = { _tag: "paired", session: nextSession };
     syncView();
@@ -1462,7 +1611,10 @@ async function handleIncomingConnection(conn: TransportConn): Promise<void> {
   attachSession(conn, reader);
 }
 
-async function connectToPeer(rawValue?: string, { silent = false }: { silent?: boolean } = {}): Promise<void> {
+async function connectToPeer(
+  rawValue?: string,
+  { silent = false, isReconnect = false }: { silent?: boolean; isReconnect?: boolean } = {},
+): Promise<void> {
   if (isConnecting() || getSession()) return;
   if (!silent) clearAlert();
   const parsed = parseInviteInput(rawValue ?? ui.peerInput.value);
@@ -1476,48 +1628,74 @@ async function connectToPeer(rawValue?: string, { silent = false }: { silent?: b
     if (!silent) showAlert("That doesn't look like a valid pairing code or address.");
     return;
   }
-  if (parsed.resumeToken) outgoingResumeToken = parsed.resumeToken;
+  if (parsed.resumeToken) {
+    outgoingResumeToken = parsed.resumeToken;
+  } else if (address !== pendingAutoConnect) {
+    outgoingResumeToken = "";
+  }
+  pendingAutoConnect = null;
   ui.peerInput.value = address;
   const controller = new AbortController();
   const priorEnded = isSessionEnded();
+  if (!silent) stopAutoReconnect();
   const retry = silent ? getRetryFiber() : null;
-  appState = { _tag: "connecting", abort: controller, priorEnded, silent, retry };
+  const initialStage = isPairingCode(address) ? "Verifying code…" : "Opening direct P2P…";
+  appState = { _tag: "connecting", abort: controller, priorEnded, silent, retry, stage: initialStage };
   syncView();
 
+  const setStage = (stage: string) => {
+    if (appState._tag !== "connecting" || appState.abort !== controller) return;
+    if (appState.stage === stage) return;
+    appState = { ...appState, stage };
+    ui.connectStage.textContent = stage;
+    renderTransport();
+  };
+
   let conn: TransportConn | null = null;
+  let dialTimer: ReturnType<typeof setTimeout> | null = null;
+  const closeOnAbort = () => {
+    if (conn) void conn.close().catch(() => {});
+  };
   try {
     if (targetEngine !== engineMode || !runtime || !listener) {
+      setStage("Starting engine…");
       await boot(targetEngine);
     }
     if (controller.signal.aborted) throw controller.signal.reason;
     if (!runtime) throw new Error("Transport engine failed to start.");
     await runtime.describeAddress(address);
 
-    const timeoutMs = silent ? AUTO_RECONNECT_DIAL_TIMEOUT_MS : DIAL_TIMEOUT_MS;
-    const timer = setTimeout(() => controller.abort(new Error("Connection timed out")), timeoutMs);
-    try {
-      conn = await runtime.dial(address, DERP_MAP_URL, { port: 1, signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
+    const timeoutMs = silent || isReconnect ? AUTO_RECONNECT_DIAL_TIMEOUT_MS : DIAL_TIMEOUT_MS;
+    dialTimer = setTimeout(() => controller.abort(new Error("Connection timed out")), timeoutMs);
+    conn = await runtime.dial(address, DERP_MAP_URL, { port: 1, signal: controller.signal, onStage: setStage });
     if (controller.signal.aborted) throw controller.signal.reason;
+    controller.signal.addEventListener("abort", closeOnAbort, { once: true });
 
+    setStage("Confirming session…");
     await conn.write(MAGIC);
     const reader = new StreamReader(conn);
     const reply = await reader.readExact(4);
-    if (controller.signal.aborted) throw controller.signal.reason;
+    if (controller.signal.aborted || getSession()) throw controller.signal.reason || new DOMException("Superseded", "AbortError");
     if (!isMagic(reply)) throw new Error("Peer did not accept the paired session.");
+    clearTimeout(dialTimer);
+    dialTimer = null;
+    controller.signal.removeEventListener("abort", closeOnAbort);
     const wasReconnect = Boolean(priorEnded && lastPeerAddress && address === lastPeerAddress);
-    appState = { _tag: "ready" };
-    attachSession(conn, reader, { isReconnect: wasReconnect });
+    attachSession(conn, reader, { isReconnect: wasReconnect, selfAbort: controller });
     lastPeerAddress = address;
     syncView();
   } catch (err) {
     if (conn) await conn.close().catch(() => {});
-    if (!silent && (err as { name?: string })?.name !== "AbortError") {
-      showAlert(err instanceof Error ? err.message : String(err));
+    const isCurrentAttempt = appState._tag === "connecting" && appState.abort === controller;
+    if (isCurrentAttempt) {
+      if (!getSession()) outgoingResumeToken = "";
+      if (!silent && !isFatal() && (err as { name?: string })?.name !== "AbortError") {
+        showAlert(err instanceof Error ? err.message : String(err));
+      }
     }
   } finally {
+    if (dialTimer) clearTimeout(dialTimer);
+    controller.signal.removeEventListener("abort", closeOnAbort);
     if (appState._tag === "connecting" && appState.abort === controller) {
       appState = appState.priorEnded
         ? { _tag: "disconnected", reason: "Connection lost.", clean: false, retry: appState.retry }
@@ -1561,13 +1739,27 @@ function renderAddressDetails(desc: AddressDescription, map: DerpMap | null): vo
 function handleRuntimeError(err: unknown, seq = bootSeq): void {
   if (isClosing() || seq !== bootSeq) return;
   const msg = err instanceof Error ? err.message : String(err);
+  const prev = appState;
   appState = { _tag: "fatal", mode: engineMode, message: msg };
+  if (prev._tag === "disconnected" || prev._tag === "connecting") {
+    if (prev.retry) Effect.runFork(Fiber.interrupt(prev.retry));
+  }
+  if (prev._tag === "connecting") {
+    prev.abort.abort(new Error(msg));
+  } else if (prev._tag === "paired") {
+    prev.session.destroy(null);
+  }
   runtime = null;
+  listener = null;
+  pendingAutoConnect = null;
+  outgoingResumeToken = "";
+  activePeers.clear();
+  ui.addressArea.hidden = true;
   showAlert(`Engine stopped: ${msg}`);
   ui.engineNotice.hidden = false;
   ui.engineNoticeText.textContent = `Engine stopped: ${msg}`;
   ui.engineNotice.querySelector(".spinner")?.remove();
-  renderTransport();
+  syncView();
 }
 
 function ensureNoticeSpinner(): void {
@@ -1622,6 +1814,7 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
   }
   listener = null;
   activePeers.clear();
+  syncSettingsPair();
   updateEngineUI();
 
   if (!globalThis.isSecureContext || !globalThis.crypto?.subtle) {
@@ -1629,20 +1822,36 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
     return;
   }
 
-  ui.addressArea.hidden = true;
-  ui.codeBlock.hidden = true;
-  ui.pairingCode.textContent = "…";
-  ui.qrCode.replaceChildren();
+  if (mode === "wasm") {
+    ui.addressArea.hidden = true;
+    ui.codeBlock.hidden = true;
+    ui.engineNotice.hidden = false;
+    ensureNoticeSpinner();
+    ui.engineNoticeText.textContent = "Loading tailcat WASM (~6 MB)…";
+  } else {
+    ui.engineNotice.hidden = true;
+    ui.addressArea.hidden = false;
+    ui.codeBlock.hidden = false;
+    ui.codeBlock.dataset.loading = "true";
+    ui.pairingCode.dataset.loading = "true";
+    ui.pairingCode.disabled = true;
+    ui.pairingCode.innerHTML = `<span class="skel-bar" aria-hidden="true"></span>`;
+    ui.copyCode.disabled = true;
+    ui.rotateCode.disabled = true;
+    ui.qrCode.dataset.loading = "true";
+    ui.qrCode.replaceChildren();
+    ui.copyLink.disabled = true;
+    ui.copyAddr.disabled = true;
+  }
+  ui.rotateCode.classList.remove("spinning");
   ui.detailRegion.textContent = "-";
   ui.detailNode.textContent = "-";
-  ui.engineNotice.hidden = false;
-  ensureNoticeSpinner();
-  ui.engineNoticeText.textContent = mode === "wasm" ? "Loading tailcat WASM (~6 MB)…" : "Connecting to DERP relay…";
 
   webRTCEnabled = ui.webrtcToggle.checked;
   ui.webrtcNote.textContent = webRTCEnabled
     ? "Connect directly when possible; fall back to relay."
     : "Disabled. All traffic relays through DERP.";
+  syncLanIpRow(lanIpGranted ? "granted" : undefined);
   renderTransport();
 
   let instance: TransportEngine | null = null;
@@ -1663,8 +1872,29 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
       },
       onPairingCodeChange: (code) => {
         if (seq !== bootSeq) return;
-        ui.pairingCode.textContent = code || "…";
-        ui.codeBlock.hidden = !code;
+        const ready = Boolean(code && code !== "Unavailable");
+        if (ready) {
+          ui.codeBlock.dataset.loading = "false";
+          ui.pairingCode.dataset.loading = "false";
+          ui.pairingCode.textContent = code;
+          ui.pairingCode.disabled = false;
+          ui.copyCode.disabled = false;
+          ui.rotateCode.disabled = false;
+        } else if (code === "Unavailable") {
+          ui.codeBlock.dataset.loading = "false";
+          ui.pairingCode.dataset.loading = "false";
+          ui.pairingCode.textContent = code;
+          ui.pairingCode.disabled = true;
+          ui.copyCode.disabled = true;
+          ui.rotateCode.disabled = false;
+        } else {
+          ui.codeBlock.dataset.loading = "true";
+          ui.pairingCode.dataset.loading = "true";
+          ui.pairingCode.disabled = true;
+          ui.pairingCode.innerHTML = `<span class="skel-bar" aria-hidden="true"></span>`;
+          ui.copyCode.disabled = true;
+        }
+        ui.codeBlock.hidden = engineMode !== "js";
         syncSettingsPair();
       },
       onError: (err) => handleRuntimeError(err, seq),
@@ -1704,9 +1934,20 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
     ui.addressArea.hidden = false;
     if (mode === "js") {
       ui.codeBlock.hidden = false;
-      ui.pairingCode.textContent = runtime.pairingCode || "…";
+      const code = runtime.pairingCode;
+      if (code && code !== "Unavailable") {
+        ui.codeBlock.dataset.loading = "false";
+        ui.pairingCode.dataset.loading = "false";
+        ui.pairingCode.textContent = code;
+        ui.pairingCode.disabled = false;
+        ui.copyCode.disabled = false;
+        ui.rotateCode.disabled = false;
+      }
     }
+    ui.qrCode.dataset.loading = "false";
     renderQrSvg(ui.qrCode, inviteLink());
+    ui.copyLink.disabled = false;
+    ui.copyAddr.disabled = false;
     syncSettingsPair();
     ui.engineNotice.hidden = true;
     ui.detailNode.textContent = listener.nodeKey || "-";
@@ -1721,9 +1962,7 @@ async function boot(mode: EngineMode = engineMode): Promise<void> {
       .catch(() => {});
 
     if (pendingAutoConnect && !getSession() && !isConnecting()) {
-      const addr = pendingAutoConnect;
-      pendingAutoConnect = null;
-      void connectToPeer(addr);
+      void connectToPeer(pendingAutoConnect);
     }
   } catch (err) {
     if (seq !== bootSeq) return;
@@ -1749,9 +1988,10 @@ function flashButton(btn: HTMLButtonElement, label: string, ok = true): void {
   const prev = copyTimers.get(btn);
   if (prev) clearTimeout(prev);
   span.textContent = label;
-  if (svg && ok) svg.outerHTML = ICONS.check;
+  if (svg) svg.outerHTML = ok ? ICONS.check : (btn.dataset.origIcon || svg.outerHTML);
   btn.dataset.copied = ok ? "true" : "false";
-  ui.copyNote.textContent = label;
+  const note = ui.settingsDialog.open ? ui.settingsCopyNote : ui.copyNote;
+  note.textContent = label;
   copyTimers.set(
     btn,
     setTimeout(() => {
@@ -1759,7 +1999,7 @@ function flashButton(btn: HTMLButtonElement, label: string, ok = true): void {
       const curSvg = btn.querySelector("svg");
       if (curSvg && btn.dataset.origIcon) curSvg.outerHTML = btn.dataset.origIcon;
       delete btn.dataset.copied;
-      ui.copyNote.textContent = "";
+      if (note.textContent === label) note.textContent = "";
       copyTimers.delete(btn);
     }, 1800),
   );
@@ -1847,17 +2087,24 @@ ui.alertClose.addEventListener("click", clearAlert);
 ui.copyCode.addEventListener("click", () => copyText(runtime?.pairingCode, ui.copyCode));
 ui.pairingCode.addEventListener("click", () => copyText(runtime?.pairingCode, ui.copyCode, ui.pairingCode));
 ui.rotateCode.addEventListener("click", async () => {
-  if (!runtime?.rotatePairingCode) return;
+  const targetRuntime = runtime;
+  const seq = bootSeq;
+  if (!targetRuntime?.rotatePairingCode) return;
   ui.rotateCode.disabled = true;
   ui.rotateCode.classList.add("spinning");
   ui.pairingCode.textContent = "…";
   try {
-    await runtime.rotatePairingCode();
+    await targetRuntime.rotatePairingCode();
   } catch (err) {
+    if (seq !== bootSeq || runtime !== targetRuntime || isFatal()) return;
+    ui.pairingCode.textContent = "Unavailable";
+    syncSettingsPair();
     showAlert(`Could not rotate code: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
-    ui.rotateCode.classList.remove("spinning");
-    ui.rotateCode.disabled = false;
+    if (seq === bootSeq && runtime === targetRuntime) {
+      ui.rotateCode.classList.remove("spinning");
+      ui.rotateCode.disabled = false;
+    }
   }
 });
 ui.copyLink.addEventListener("click", () => copyText(inviteLink(), ui.copyLink));
@@ -1937,8 +2184,41 @@ ui.reconnectBtn.addEventListener("click", () => {
     stopAutoReconnect();
     appState = { _tag: "disconnected", reason: "Reconnecting…", clean: false, retry: null };
     syncView();
-    void connectToPeer(lastPeerAddress);
+    void connectToPeer(lastPeerAddress, { isReconnect: true });
   }
+});
+ui.resumeSessionBtn.addEventListener("click", () => {
+  const saved = pendingSavedSession;
+  if (!saved) return;
+  if (isConnecting()) cancelConnect();
+  pendingSavedSession = null;
+  lastPeerAddress = saved.peerAddress;
+  lastPeerNodeKey = saved.peerNodeKey;
+  sessionResumeToken = saved.resumeToken;
+  ui.msgInput.value = saved.draft;
+  const restored = restoreTextItems(saved.messages);
+  let maxMsgId = 0;
+  for (const msg of restored) {
+    if (msg.msgId > maxMsgId) maxMsgId = msg.msgId;
+    if (msg.dir === "in" && saved.peerNodeKey) {
+      seenIncomingIds.add(`${saved.peerNodeKey}:${msg.msgId}`);
+    }
+    addTextMessage(msg);
+  }
+  nextMsgIdCounter = Math.max(nextMsgIdCounter, maxMsgId + 1);
+  appState = {
+    _tag: "disconnected",
+    reason: "Reconnecting…",
+    clean: false,
+    retry: null,
+  };
+  syncView();
+  void connectToPeer(lastPeerAddress, { isReconnect: true });
+});
+ui.dismissResumeBtn.addEventListener("click", () => {
+  pendingSavedSession = null;
+  clearPersistedSession();
+  syncView();
 });
 ui.cancelReconnectBtn.addEventListener("click", () => {
   stopAutoReconnect();
@@ -1949,6 +2229,8 @@ ui.cancelReconnectBtn.addEventListener("click", () => {
 ui.newSessionBtn.addEventListener("click", () => {
   stopAutoReconnect();
   if (isConnecting()) cancelConnect();
+  clearPersistedSession();
+  pendingSavedSession = null;
   appState = { _tag: "ready" };
   lastPeerAddress = "";
   lastPeerNodeKey = "";
@@ -2021,6 +2303,7 @@ ui.saveAllBtn.addEventListener("click", async () => {
 
 ui.settingsBtn.addEventListener("click", () => {
   syncSettingsPair();
+  void queryLanIpPermission();
   if (!ui.settingsDialog.open) {
     ui.settingsDialog.showModal();
     renderQrSvg(ui.settingsQrCode, settingsInviteLink());
@@ -2067,13 +2350,17 @@ ui.previewDialog.addEventListener("close", () => {
 ui.clearTransfers.addEventListener("click", clearFinishedTransfers);
 
 ui.engineJsBtn.addEventListener("click", () => {
-  if (!isConnecting() && !getSession() && engineMode !== "js") {
+  if (!isConnecting() && !getSession() && !isSessionEnded() && engineMode !== "js") {
+    pendingAutoConnect = null;
+    outgoingResumeToken = "";
     clearAlert();
     void boot("js");
   }
 });
 ui.engineWasmBtn.addEventListener("click", () => {
-  if (!isConnecting() && !getSession() && engineMode !== "wasm") {
+  if (!isConnecting() && !getSession() && !isSessionEnded() && engineMode !== "wasm") {
+    pendingAutoConnect = null;
+    outgoingResumeToken = "";
     clearAlert();
     void boot("wasm");
   }
@@ -2084,8 +2371,12 @@ ui.webrtcToggle.addEventListener("change", () => {
   ui.webrtcNote.textContent = webRTCEnabled
     ? "Connect directly when possible; fall back to relay."
     : "Disabled. All traffic relays through DERP.";
+  syncLanIpRow(lanIpGranted ? "granted" : undefined);
   runtime?.setWebRTCEnabled(webRTCEnabled);
   renderTransport();
+});
+ui.lanIpBtn.addEventListener("click", () => {
+  void requestLanIpPermission();
 });
 ui.savePickerToggle.addEventListener("change", () => {
   savePickerEnabled = ui.savePickerToggle.checked;
@@ -2103,7 +2394,6 @@ const qrScanner = createQrScanner({
   detectAddressEngine,
   onDetected: (rawInvite) => {
     const parsed = parseInviteInput(rawInvite);
-    if (parsed.resumeToken) outgoingResumeToken = parsed.resumeToken;
     ui.peerInput.value = parsed.address;
     updateConnectButton();
     void connectToPeer(rawInvite);
@@ -2129,7 +2419,7 @@ function consumeUrlHash(): void {
   }
 }
 
-function applyHashAddress(): { address: string; targetEngine: EngineMode } | null {
+function applyHashAddress(applyToken = true): { address: string; targetEngine: EngineMode; resumeToken: string } | null {
   const raw = location.hash.slice(1);
   if (!raw) {
     ui.pairView.classList.remove("has-invite");
@@ -2141,18 +2431,21 @@ function applyHashAddress(): { address: string; targetEngine: EngineMode } | nul
     ui.pairView.classList.remove("has-invite");
     return null;
   }
-  if (resumeToken) outgoingResumeToken = resumeToken;
+  if (applyToken) outgoingResumeToken = resumeToken;
   consumeUrlHash();
-  ui.peerInput.value = address;
-  ui.pairView.classList.add("has-invite");
-  updateConnectButton();
-  return { address, targetEngine };
+  if (applyToken) {
+    ui.peerInput.value = address;
+    ui.pairView.classList.add("has-invite");
+    updateConnectButton();
+  }
+  return { address, targetEngine, resumeToken };
 }
 
 window.addEventListener("hashchange", () => {
-  const hash = applyHashAddress();
-  if (hash && !getSession() && !isConnecting()) {
-    void connectToPeer(hash.address);
+  const canConnect = !getSession() && !isConnecting();
+  const hash = applyHashAddress(canConnect);
+  if (hash && canConnect) {
+    void connectToPeer(hash.resumeToken ? `${hash.address}&r=${hash.resumeToken}` : hash.address);
   }
 });
 
@@ -2198,23 +2491,7 @@ if (initialHash) {
 } else {
   const saved = loadPersistedSession();
   if (saved && saved.messages.length > 0) {
-    lastPeerAddress = saved.peerAddress;
-    lastPeerNodeKey = saved.peerNodeKey;
-    sessionResumeToken = saved.resumeToken;
-    ui.msgInput.value = saved.draft;
-    const restored = restoreTextItems(saved.messages);
-    let maxMsgId = 0;
-    for (const msg of restored) {
-      if (msg.msgId > maxMsgId) maxMsgId = msg.msgId;
-      addTextMessage(msg);
-    }
-    nextMsgIdCounter = Math.max(nextMsgIdCounter, maxMsgId + 1);
-    appState = {
-      _tag: "disconnected",
-      reason: "Tab restored — reconnect to rejoin peer.",
-      clean: false,
-      retry: null,
-    };
+    pendingSavedSession = saved;
   }
 }
 syncView();

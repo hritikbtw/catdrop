@@ -108,17 +108,24 @@ export const opfsSweepOrphansEffect: Effect.Effect<void> = Effect.promise(async 
 export function cleanupItemStorage(item: TransferItem | null | undefined): void {
   if (!item || item.dir !== "in") return;
   if (item.target._tag === "opfs" || item.target._tag === "picker") {
-    if (item.target.writable) {
-      const w = item.target.writable;
-      item.target.writable = null;
-      void w.abort().catch(() => {});
-    }
+    const w = item.target.writable;
+    item.target.writable = null;
     if (item.target._tag === "opfs") {
       const n = item.target.name;
       item.target = { _tag: "none" };
-      void opfsRemovePart(n);
+      if (w) {
+        void w
+          .abort()
+          .catch(() => {})
+          .finally(() => {
+            void opfsRemovePart(n);
+          });
+      } else {
+        void opfsRemovePart(n);
+      }
     } else {
       item.target = { _tag: "none" };
+      if (w) void w.abort().catch(() => {});
     }
   } else if (item.target._tag === "memory") {
     item.target.chunks = [];

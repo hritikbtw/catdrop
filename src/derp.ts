@@ -143,9 +143,11 @@ export class DerpClient {
             resume(Effect.succeed(this));
           }, fail);
         } catch (err) {
+          const wasReady = this.ready;
           signal.removeEventListener("abort", onAbort);
           fail(err);
           this.close();
+          if (wasReady) this.onClose?.();
         }
       };
 

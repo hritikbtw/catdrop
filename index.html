@@ -26,8 +26,8 @@
         <div class="topbar-right">
           <div class="status" id="path-status" data-state="loading" role="status" aria-live="polite">
             <span class="status-dot" aria-hidden="true"></span>
-            <span class="status-label" id="path-label">Connecting…</span>
-            <span class="status-detail" id="path-detail">Starting relay</span>
+            <span class="status-label" id="path-label">Starting…</span>
+            <span class="status-detail" id="path-detail"></span>
           </div>
           <button type="button" class="btn btn-sm btn-primary" id="save-all-btn" hidden>
             <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -51,6 +51,16 @@
       <button type="button" class="text-btn" id="alert-close">Dismiss</button>
     </div>
 
+    <div class="resume-banner" id="resume-banner" hidden>
+      <span class="resume-banner-text" id="resume-banner-text">Previous chat available</span>
+      <div class="resume-banner-actions">
+        <button type="button" class="btn btn-sm btn-primary" id="resume-session-btn">Resume</button>
+        <button type="button" class="btn btn-sm btn-icon-sq" id="dismiss-resume-btn" title="Dismiss" aria-label="Dismiss previous chat">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
+
     <!-- State 1: Pair / Connect -->
     <main class="workspace pair-view" id="pair-view">
       <section class="pane pane-share" aria-labelledby="share-title">
@@ -58,35 +68,35 @@
           <h1 id="share-title">Share</h1>
         </div>
 
-        <div class="engine-notice" id="engine-notice">
+        <div class="engine-notice" id="engine-notice" hidden>
           <span class="spinner" aria-hidden="true"></span>
-          <span id="engine-notice-text">Connecting to DERP relay…</span>
+          <span id="engine-notice-text">Loading…</span>
         </div>
 
-        <div id="address-area" hidden>
-          <div class="code-block" id="code-block" hidden>
-            <label class="field-label" for="pairing-code">Pairing code</label>
+        <div id="address-area">
+          <div class="code-block" id="code-block" data-loading="true">
+            <span class="field-label" id="pairing-code-label">Pairing code</span>
             <div class="code-row">
-              <button type="button" class="pairing-code" id="pairing-code" title="Click to copy pairing code">…</button>
-              <button type="button" class="btn btn-sm" id="copy-code">
+              <button type="button" class="pairing-code" id="pairing-code" data-loading="true" aria-describedby="pairing-code-label" title="Click to copy pairing code" disabled><span class="skel-bar" aria-hidden="true"></span></button>
+              <button type="button" class="btn btn-sm" id="copy-code" disabled>
                 <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
                 <span>Copy</span>
               </button>
-              <button type="button" class="btn btn-sm btn-icon-sq" id="rotate-code" title="New code" aria-label="Generate new pairing code">
+              <button type="button" class="btn btn-sm btn-icon-sq" id="rotate-code" title="New code" aria-label="Generate new pairing code" disabled>
                 <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16M8 16H3v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
               </button>
             </div>
           </div>
 
           <div class="qr-inline">
-            <div class="qr-frame" id="qr-code"></div>
+            <div class="qr-frame" id="qr-code" data-loading="true"></div>
             <div class="qr-side">
               <div class="action-row">
-                <button type="button" class="btn btn-sm" id="copy-link">
+                <button type="button" class="btn btn-sm" id="copy-link" disabled>
                   <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17H7A5 5 0 0 1 7 7h2M15 7h2a5 5 0 1 1 0 10h-2M8 12h8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
                   <span>Copy link</span>
                 </button>
-                <button type="button" class="btn btn-sm" id="copy-addr">
+                <button type="button" class="btn btn-sm" id="copy-addr" disabled>
                   <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
                   <span>Copy address</span>
                 </button>
@@ -103,7 +113,6 @@
               <code class="address" id="listen-addr" tabindex="0"></code>
             </div>
           </details>
-          <span class="sr-only" id="copy-note" aria-live="polite"></span>
         </div>
       </section>
 
@@ -119,6 +128,11 @@
             <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 12h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
             <span>Scan</span>
           </button>
+        </div>
+
+        <div class="connect-progress" id="connect-progress" hidden aria-live="polite">
+          <div class="connect-progress-track" aria-hidden="true"><div class="connect-progress-bar"></div></div>
+          <span class="connect-stage" id="connect-stage">Connecting…</span>
         </div>
 
         <div class="connect-action">
@@ -142,7 +156,7 @@
         <div class="disconnected-inner">
           <span class="disconnected-text" id="disconnected-text">Peer disconnected.</span>
           <div class="disconnected-actions">
-            <button type="button" class="btn btn-sm btn-primary" id="reconnect-btn" title="Reconnect now" aria-label="Reconnect now" hidden>
+            <button type="button" class="btn btn-sm btn-primary" id="reconnect-btn" title="Reconnect now" hidden>
               <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
               <span>Reconnect now</span>
             </button>
@@ -177,6 +191,7 @@
         <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>
       </span>
     </footer>
+    <span class="sr-only" id="copy-note" aria-live="polite"></span>
   </div>
 
   <dialog id="settings-dialog" class="dialog settings-dialog" aria-labelledby="settings-title">
@@ -208,6 +223,15 @@
           <span class="switch-track" aria-hidden="true"></span>
         </span>
       </label>
+
+      <div class="toggle-row" id="lan-ip-row" hidden>
+        <span class="toggle-text">
+          <strong>Allow LAN direct IP</strong>
+          <span class="toggle-desc" id="lan-ip-note">Requests mic + camera once to unmask local Wi-Fi/hotspot IPs; never recorded.</span>
+        </span>
+        <button type="button" class="btn btn-sm" id="lan-ip-btn">Allow</button>
+        <span class="toggle-desc" id="lan-ip-status" hidden>Allowed</span>
+      </div>
 
       <label class="toggle-row" for="save-picker-toggle" id="save-picker-row" hidden>
         <span class="toggle-text">
@@ -259,6 +283,7 @@
       <p class="fine-print">
         Relayed via <a href="https://github.com/tailscale/tailcat" target="_blank" rel="noreferrer">tailcat</a> and <a href="https://github.com/tailfile/tailcat-wasm" target="_blank" rel="noreferrer">tailcat-wasm</a> · <a href="./dist/THIRD_PARTY_NOTICES.txt" target="_blank" rel="noreferrer">notices</a>.
       </p>
+      <span class="sr-only" id="settings-copy-note" aria-live="polite"></span>
     </div>
   </dialog>
 
@@ -301,7 +326,6 @@
 
   <script src="./vendor/tweetnacl.min.js"></script>
   <script src="./vendor/qrcode-generator.js"></script>
-  <script src="./vendor/jsQR.js"></script>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>

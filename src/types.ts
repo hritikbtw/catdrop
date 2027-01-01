@@ -126,7 +126,7 @@ export interface TransportEngine {
   dial(
     address: string,
     derpMapURL: string,
-    opts?: { port?: number; signal?: AbortSignal },
+    opts?: { port?: number; signal?: AbortSignal; onStage?: (stage: string) => void },
   ): Promise<TransportConn>;
   close(): void;
 }
@@ -253,6 +253,7 @@ export interface IncomingTransfer extends TransferBase {
   writeAborted?: boolean;
   writeChain?: Promise<void>;
   flushPromise?: Promise<void> | null;
+  finishPromise?: Promise<void> | null;
   writeBatch?: Uint8Array[];
   writeBatchLen?: number;
   pendingWriteBytes?: number;

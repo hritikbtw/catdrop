@@ -46,6 +46,7 @@ interface UnackedEntry {
   send: () => void;
   sentAt: number;
   retries: number;
+  sacked?: boolean;
 }
 
 interface Waiter<T> {
@@ -96,6 +97,14 @@ export class StreamConn implements TransportConn {
     return this.mode._tag === "dc-open" && this.mode.restarting;
   }
 
+  private dcRecoverable(): boolean {
+    const st = this.pc?.connectionState;
+    return (
+      (st === "disconnected" || st === "connecting" || st === "new" || this.dcRestarting) &&
+      this.dc?.readyState === "open"
+    );
+  }
+
   get peerDerpGone(): boolean {
     return this.mode.peerGone;
   }
@@ -137,6 +146,7 @@ export class StreamConn implements TransportConn {
   private derpSrtt = 0;
   private derpRttVar = 0;
   private dcFrameBuf: Uint8Array<ArrayBuffer> | null = null;
+  private writeLock: Promise<void> = Promise.resolve();
 
   getDerpStats(): { window: number; srtt: number; rttVar: number; unacked: number } {
     return {
@@ -193,6 +203,8 @@ export class StreamConn implements TransportConn {
     this.pc = null;
     try {
       if (oldDc) {
+        oldDc.onopen = null;
+        oldDc.onmessage = null;
         oldDc.onclose = null;
         oldDc.onerror = null;
         oldDc.close();
@@ -202,6 +214,7 @@ export class StreamConn implements TransportConn {
       if (oldPc) {
         oldPc.onconnectionstatechange = null;
         oldPc.onicecandidate = null;
+        oldPc.ondatachannel = null;
         oldPc.close();
       }
     } catch {}
@@ -216,8 +229,24 @@ export class StreamConn implements TransportConn {
     dc.binaryType = "arraybuffer";
     dc.bufferedAmountLowThreshold = DC_BUFFERED_LOW;
     dc.onopen = () => {
-      if (this.closed) return;
+      if (this.closed || this.dc !== dc) return;
+      // Never switch a stream from DERP to DC once any sequenced DERP bytes are in flight.
+      if (
+        this.derpSendSeq > 1 ||
+        this.derpUnacked.size > 0 ||
+        this.derpRecvNext > 1 ||
+        this.derpOOO.size > 0 ||
+        this.derpFinSeq !== null
+      ) {
+        this.fallbackToDerp(false);
+        return;
+      }
       this.mode = { _tag: "dc-open", restarting: false, peerGone: this.mode.peerGone };
+      if (this.derpRetryTimer) {
+        clearInterval(this.derpRetryTimer);
+        this.derpRetryTimer = null;
+      }
+      this.wakeDerpWindowWaiters();
       onOpen?.();
     };
     dc.onmessage = (event) => {
@@ -245,6 +274,38 @@ export class StreamConn implements TransportConn {
     };
   }
 
+  private buildDerpSacks(): Array<[number, number]> | undefined {
+    if (this.derpOOO.size === 0) return undefined;
+    const seqs = Array.from(this.derpOOO.keys()).sort((a, b) => a - b);
+    const ranges: Array<[number, number]> = [];
+    let start = seqs[0];
+    let end = start;
+    for (let i = 1; i < seqs.length; i += 1) {
+      const s = seqs[i];
+      if (s === end + 1) {
+        end = s;
+      } else {
+        ranges.push([start, end]);
+        if (ranges.length >= 8) return ranges;
+        start = s;
+        end = s;
+      }
+    }
+    ranges.push([start, end]);
+    return ranges;
+  }
+
+  private emitDerpAck(): void {
+    if (this.closed) return;
+    this.derpUnackedRecv = 0;
+    const msg: Record<string, unknown> = { type: "ack", next: this.derpRecvNext };
+    const sacks = this.buildDerpSacks();
+    if (sacks) msg.sacks = sacks;
+    try {
+      this.sendCtrlRemote(msg);
+    } catch {}
+  }
+
   private scheduleDerpAck(force = false): void {
     if (this.closed) return;
     this.derpUnackedRecv += 1;
@@ -253,20 +314,13 @@ export class StreamConn implements TransportConn {
         clearTimeout(this.derpAckTimer);
         this.derpAckTimer = null;
       }
-      this.derpUnackedRecv = 0;
-      try {
-        this.sendCtrlRemote({ type: "ack", next: this.derpRecvNext });
-      } catch {}
+      this.emitDerpAck();
       return;
     }
     if (this.derpAckTimer) return;
     this.derpAckTimer = setTimeout(() => {
       this.derpAckTimer = null;
-      if (this.closed) return;
-      this.derpUnackedRecv = 0;
-      try {
-        this.sendCtrlRemote({ type: "ack", next: this.derpRecvNext });
-      } catch {}
+      this.emitDerpAck();
     }, 4);
   }
 
@@ -290,6 +344,8 @@ export class StreamConn implements TransportConn {
         this.derpRecvNext += 1;
       }
       if (this.derpFinSeq !== null && this.derpRecvNext === this.derpFinSeq) {
+        this.derpRecvNext += 1;
+        this.derpFinSeq = null;
         this.remoteFin = true;
         this.wakeRecvWaiters();
       }
@@ -300,16 +356,18 @@ export class StreamConn implements TransportConn {
   }
 
   private ensureDerpRetryTimer(): void {
-    if (this.derpRetryTimer || this.closed) return;
+    if (this.derpRetryTimer || this.closed || this.mode._tag === "dc-open") return;
     this.derpRetryTimer = setInterval(() => {
-      if (this.closed || this.derpUnacked.size === 0) {
+      if (this.closed || this.derpUnacked.size === 0 || this.mode._tag === "dc-open") {
         if (this.derpRetryTimer) clearInterval(this.derpRetryTimer);
         this.derpRetryTimer = null;
         return;
       }
       const now = performance.now();
       const base = this.computeDerpRto();
+      let resent = 0;
       for (const entry of this.derpUnacked.values()) {
+        if (entry.sacked) continue;
         const wait = Math.min(DERP_RETRY_MAX_MS, base * Math.pow(1.4, entry.retries));
         if (now - entry.sentAt < wait) continue;
         if (entry.retries >= DERP_MAX_RETRIES) {
@@ -321,6 +379,8 @@ export class StreamConn implements TransportConn {
         try {
           entry.send();
         } catch {}
+        resent += 1;
+        if (resent >= 4) break;
       }
     }, 100);
   }
@@ -329,6 +389,7 @@ export class StreamConn implements TransportConn {
     if (this.closed) return;
     const now = performance.now();
     for (const entry of this.derpUnacked.values()) {
+      if (entry.sacked) continue;
       entry.sentAt = now;
       try {
         entry.send();
@@ -347,6 +408,7 @@ export class StreamConn implements TransportConn {
 
   private async waitForDerpWindow(maxWindow: number | null = null): Promise<void> {
     while (true) {
+      if (this.mode._tag === "dc-open") break;
       const limit = this.getEffectiveDerpWindow(maxWindow);
       if (this.derpUnacked.size < limit) break;
       if (this.closed) throw this.failError || new Error("Connection closed");
@@ -385,22 +447,59 @@ export class StreamConn implements TransportConn {
       const next = Number(msg.next);
       if (Number.isFinite(next) && next > 0) {
         const now = performance.now();
+        const sacks = Array.isArray(msg.sacks) ? msg.sacks : null;
         let freed = false;
-        for (const [seq, entry] of Array.from(this.derpUnacked.entries())) {
-          if (seq < next) {
-            if (entry.retries === 0) {
-              const sample = Math.max(10, Math.min(2000, now - entry.sentAt));
-              if (this.derpSrtt <= 0) {
-                this.derpSrtt = sample;
-                this.derpRttVar = sample * 0.5;
-              } else {
-                const diff = Math.abs(this.derpSrtt - sample);
-                this.derpRttVar = 0.75 * this.derpRttVar + 0.25 * diff;
-                this.derpSrtt = 0.875 * this.derpSrtt + 0.125 * sample;
+        const sampleRtt = (entry: UnackedEntry) => {
+          if (entry.retries !== 0) return;
+          const sample = Math.max(10, Math.min(2000, now - entry.sentAt));
+          if (this.derpSrtt <= 0) {
+            this.derpSrtt = sample;
+            this.derpRttVar = sample * 0.5;
+          } else {
+            const diff = Math.abs(this.derpSrtt - sample);
+            this.derpRttVar = 0.75 * this.derpRttVar + 0.25 * diff;
+            this.derpSrtt = 0.875 * this.derpSrtt + 0.125 * sample;
+          }
+        };
+        let firstSackStart = Infinity;
+        if (sacks) {
+          for (const range of sacks) {
+            if (!Array.isArray(range) || range.length !== 2) continue;
+            const start = Number(range[0]);
+            const end = Number(range[1]);
+            if (!Number.isFinite(start) || !Number.isFinite(end) || end < start || end - start > DERP_OOO_MAX) continue;
+            if (start >= next && start < firstSackStart) firstSackStart = start;
+            for (let s = Math.max(next, start); s <= end; s += 1) {
+              const entry = this.derpUnacked.get(s);
+              if (entry && !entry.sacked) {
+                sampleRtt(entry);
+                entry.sacked = true;
               }
             }
+          }
+        }
+        for (const [seq, entry] of Array.from(this.derpUnacked.entries())) {
+          if (seq < next) {
+            if (!entry.sacked) sampleRtt(entry);
             this.derpUnacked.delete(seq);
             freed = true;
+          }
+        }
+        // Fast-retransmit missing gaps strictly below a received SACK range (capped at 4 per ACK).
+        if (Number.isFinite(firstSackStart)) {
+          const minGapMs = Math.max(180, this.derpSrtt > 0 ? this.derpSrtt * 0.45 : 220);
+          let fastSent = 0;
+          for (const [seq, entry] of this.derpUnacked.entries()) {
+            if (seq >= firstSackStart || entry.sacked) continue;
+            if (now - entry.sentAt < minGapMs) continue;
+            if (entry.retries >= DERP_MAX_RETRIES) continue;
+            entry.retries += 1;
+            entry.sentAt = now;
+            try {
+              entry.send();
+            } catch {}
+            fastSent += 1;
+            if (fastSent >= 4) break;
           }
         }
         if (freed) this.wakeDerpWindowWaiters();
@@ -525,9 +624,10 @@ export class StreamConn implements TransportConn {
     }
   }
 
-  private async waitForDataChannelDrain(): Promise<void> {
+  private async waitForDataChannelDrain(reserve = 0): Promise<void> {
     const dc = this.dc;
-    if (!dc || dc.readyState !== "open" || dc.bufferedAmount <= DC_BUFFERED_HIGH) return;
+    const high = Math.max(DC_BUFFERED_LOW, DC_BUFFERED_HIGH - reserve);
+    if (!dc || dc.readyState !== "open" || dc.bufferedAmount <= high) return;
     await new Promise<void>((resolve) => {
       const done = () => {
         dc.removeEventListener("bufferedamountlow", done);
@@ -540,40 +640,197 @@ export class StreamConn implements TransportConn {
     });
   }
 
+  private async waitForDcRecovery(timeoutMs = 8000): Promise<boolean> {
+    const deadline = performance.now() + timeoutMs;
+    while (!this.closed && this.mode._tag === "dc-open" && performance.now() < deadline) {
+      if (this.dcHealthy()) return true;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return this.dcHealthy();
+  }
+
+  private bulkLock: Promise<void> = Promise.resolve();
+
   async write(bytes: Uint8Array, { priority = false }: { priority?: boolean } = {}): Promise<void> {
     if (this.closed || this.localFin) throw new Error("Stream is closed for writing");
     const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (priority) {
+      await this.runWithWriteLock(() => this.writeSerialized(data, true));
+      return;
+    }
+    // Serialize bulk frames via bulkLock so frames never interleave, while releasing
+    // writeLock between waits so priority control frames never starve behind bulk writes.
+    const prevBulk = this.bulkLock;
+    let releaseBulk!: () => void;
+    this.bulkLock = new Promise<void>((res) => {
+      releaseBulk = res;
+    });
+    await prevBulk;
+    try {
+      await this.writeBulk(data);
+    } finally {
+      releaseBulk();
+    }
+  }
+
+  private async runWithWriteLock(fn: () => Promise<void>): Promise<void> {
+    const prev = this.writeLock;
+    let release!: () => void;
+    this.writeLock = new Promise<void>((res) => {
+      release = res;
+    });
+    await prev;
+    try {
+      await fn();
+    } finally {
+      release();
+    }
+  }
+
+  private async waitForCreditAtLeast(need: number): Promise<void> {
+    while (this.sendCredit < need) {
+      if (this.closed) throw this.failError || new Error("Connection closed");
+      await new Promise<void>((resolve, reject) => {
+        this.creditWaiters.push({ resolve, reject });
+      });
+    }
+  }
+
+  private async writeBulk(data: Uint8Array): Promise<void> {
+    if (data.length === 0) return;
+    const creditNeed = Math.min(data.length, INITIAL_CREDIT - REFILL_THRESHOLD);
+    // Wait for full frame credit / drain / DERP window outside writeLock so priority frames never starve
+    // behind a stalled link, then hold writeLock for the whole frame so frames can never interleave.
+    while (true) {
+      if (this.closed || this.localFin) throw this.failError || new Error("Stream is closed for writing");
+      const wasDcOpen = this.mode._tag === "dc-open";
+      let useDC = wasDcOpen && this.dcHealthy();
+      if (wasDcOpen && !useDC) {
+        if (this.dcRecoverable()) {
+          useDC = await this.waitForDcRecovery(8000);
+        }
+        if (!useDC) {
+          this.fallbackToDerp(true);
+          throw this.failError || new Error("Connection lost.");
+        }
+      }
+      await this.waitForCreditAtLeast(creditNeed);
+      const dcReserve = Math.min(data.length, DC_BUFFERED_HIGH - DC_BUFFERED_LOW);
+      if (useDC) {
+        await this.waitForDataChannelDrain(dcReserve);
+        if (this.mode._tag === "dc-open" && !this.dcHealthy()) {
+          if (this.dcRecoverable()) {
+            const recovered = await this.waitForDcRecovery(8000);
+            if (!recovered) {
+              this.fallbackToDerp(true);
+              throw this.failError || new Error("Connection lost.");
+            }
+          } else {
+            this.fallbackToDerp(true);
+            throw this.failError || new Error("Connection lost.");
+          }
+        }
+      } else if (this.mode._tag !== "dc-open") {
+        this.onEnsureDerpLanes?.();
+        await this.waitForDerpWindow(this.getEffectiveDerpWindow());
+      }
+      let retry = false;
+      await this.runWithWriteLock(async () => {
+        if (this.closed || this.localFin) throw this.failError || new Error("Connection closed");
+        const curDcOpen = this.mode._tag === "dc-open";
+        const frameUseDC = curDcOpen && this.dcHealthy();
+        if (curDcOpen && !frameUseDC) {
+          if (this.dcRecoverable()) {
+            retry = true;
+            return;
+          }
+          this.fallbackToDerp(true);
+          throw this.failError || new Error("Connection lost.");
+        }
+        if (
+          frameUseDC &&
+          this.dc &&
+          this.dc.bufferedAmount > Math.max(DC_BUFFERED_LOW, DC_BUFFERED_HIGH - dcReserve)
+        ) {
+          retry = true;
+          return;
+        }
+        if (!frameUseDC && this.derpUnacked.size >= this.getEffectiveDerpWindow()) {
+          retry = true;
+          return;
+        }
+        if (this.sendCredit < creditNeed) {
+          retry = true;
+          return;
+        }
+        await this.writeFrameLocked(data, frameUseDC, false);
+      });
+      if (!retry) return;
+    }
+  }
+
+  private async writeSerialized(bytes: Uint8Array, priority: boolean): Promise<void> {
+    if (this.closed || this.localFin) throw new Error("Stream is closed for writing");
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (data.length === 0) return;
+    const wasDcOpen = this.mode._tag === "dc-open";
+    let frameUseDC = wasDcOpen && this.dcHealthy();
+    if (wasDcOpen && !frameUseDC) {
+      // Give ICE restart a chance to recover during transient disconnect/restart instead of aborting instantly.
+      if (this.dcRecoverable()) {
+        frameUseDC = await this.waitForDcRecovery(8000);
+      }
+      if (!frameUseDC) {
+        this.fallbackToDerp(true);
+        throw this.failError || new Error("Connection lost.");
+      }
+    }
+    await this.writeFrameLocked(data, frameUseDC, priority);
+  }
+
+  private async writeFrameLocked(data: Uint8Array, useDC: boolean, priority: boolean): Promise<void> {
     let off = 0;
     while (off < data.length) {
-      const useDC = this.dcHealthy();
+      if (this.closed || this.localFin) throw this.failError || new Error("Stream is closed for writing");
       const chunkMax = useDC ? DC_CHUNK_SIZE : DERP_CHUNK_SIZE;
       const take = priority
         ? Math.min(chunkMax, data.length - off)
         : await this.waitForCredit(Math.min(chunkMax, data.length - off));
       const slice = data.subarray(off, off + take);
-      let sentViaDC = false;
-      if (useDC && this.dcHealthy() && this.dc) {
-        if (!priority) await this.waitForDataChannelDrain();
-        if (this.dcHealthy() && this.dc) {
-          if (!this.dcFrameBuf || this.dcFrameBuf.length < 1 + DC_CHUNK_SIZE) {
-            this.dcFrameBuf = new Uint8Array(1 + DC_CHUNK_SIZE);
-          }
-          const frame = this.dcFrameBuf.subarray(0, 1 + slice.length);
-          frame[0] = PKT_DATA;
-          frame.set(slice, 1);
-          try {
-            this.dc.send(frame);
-            sentViaDC = true;
-          } catch {
-            this.fallbackToDerp(true);
-          }
+      if (useDC) {
+        if (!this.dcHealthy() && this.dcRecoverable()) {
+          await this.waitForDcRecovery(8000);
         }
-      }
-      if (!sentViaDC) {
+        if (!priority) await this.waitForDataChannelDrain();
+        if (!this.dcHealthy() || !this.dc) {
+          this.fallbackToDerp(true);
+          throw this.failError || new Error("Connection lost.");
+        }
+        if (!this.dcFrameBuf || this.dcFrameBuf.length < 1 + DC_CHUNK_SIZE) {
+          this.dcFrameBuf = new Uint8Array(1 + DC_CHUNK_SIZE);
+        }
+        const frame = this.dcFrameBuf.subarray(0, 1 + slice.length);
+        frame[0] = PKT_DATA;
+        frame.set(slice, 1);
+        try {
+          this.dc.send(frame);
+        } catch {
+          this.fallbackToDerp(true);
+          throw this.failError || new Error("Connection lost.");
+        }
+      } else {
         this.onEnsureDerpLanes?.();
         const baseWin = this.getEffectiveDerpWindow();
         await this.waitForDerpWindow(priority ? baseWin + 10 : baseWin);
         if (this.closed) throw this.failError || new Error("Connection closed");
+        if (this.mode._tag === "dc-open") {
+          if (off === 0 && this.derpUnacked.size === 0) {
+            useDC = true;
+            continue;
+          }
+          this.fallbackToDerp(true);
+          throw this.failError || new Error("Connection lost.");
+        }
         const copy = slice.slice();
         this.sendDerpReliable((seq) => this.sendDataRemote(seq, copy));
       }
@@ -598,14 +855,36 @@ export class StreamConn implements TransportConn {
   async closeWrite(): Promise<void> {
     if (this.localFin || this.closed) return;
     this.localFin = true;
-    if (this.dcHealthy()) {
-      this.sendControl({ type: "fin" });
-    } else {
-      await this.waitForDerpWindow();
-      if (!this.closed) {
-        this.sendDerpReliable((seq) => this.sendCtrlRemote({ type: "fin", seq }));
+    if (this.mode._tag === "dc-open") {
+      let ok = this.dcHealthy();
+      if (!ok && this.dcRecoverable()) {
+        ok = await this.waitForDcRecovery(8000);
       }
+      if (this.closed) return;
+      if (ok) {
+        this.sendControl({ type: "fin" });
+      } else {
+        this.fallbackToDerp(true);
+      }
+      return;
     }
+    await this.waitForDerpWindow();
+    if (this.closed) return;
+    const modeTag: string = this.mode._tag;
+    if (modeTag === "dc-open") {
+      let ok = this.dcHealthy();
+      if (!ok && this.dcRecoverable()) {
+        ok = await this.waitForDcRecovery(8000);
+      }
+      if (this.closed) return;
+      if (ok) {
+        this.sendControl({ type: "fin" });
+      } else {
+        this.fallbackToDerp(true);
+      }
+      return;
+    }
+    this.sendDerpReliable((seq) => this.sendCtrlRemote({ type: "fin", seq }));
   }
 
   fail(error: Error): void {

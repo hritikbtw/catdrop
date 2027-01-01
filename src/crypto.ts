@@ -202,6 +202,7 @@ export class PeerCipher {
     } catch {
       return null;
     }
+    if (this.gcmSeen.has(counter) || counter <= this.gcmMaxRecv - 2048) return null;
     this.gcmSeen.add(counter);
     if (counter > this.gcmMaxRecv) {
       this.gcmMaxRecv = counter;
